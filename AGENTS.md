@@ -1,0 +1,82 @@
+# AGENTS.md — 本项目长期开发约束
+
+本文件是本仓库的常驻约束，任何新的会话/代理接手前必须先读它，再读 `README.md` 与
+`docs/implementation_plan.md`。与旧目录 `/data1/user/lz/SST_Diffusion/` 的约定不同之处，
+以本文件为准。
+
+## 0. 目录与作用域
+
+- 本项目**全部文件**（代码、缓存、配置、输出、checkpoint）都在
+  `/data1/user/lz/SST_Diffusion_Temperol/` 下，不写到别的目录，也不写回旧仓库。
+- 旧仓库 `/data1/user/lz/SST_Diffusion/` 只作**参考**（已有 U-FNO 扩散实现、评估脚本、
+  绘图样式 `code/plotstyle.py`），不修改它，不把新代码放进它里面。
+- 大文件（缓存、权重、图）不进 Git；只提交代码、配置、文档、清单。
+
+## 1. 研究目标（不可漂移）
+
+用**条件扩散**从真实卫星 SST 的有效观测恢复云遮挡缺失区，重点是**细尺度/高频结构**
+（锋面、中小尺度涡旋、局地梯度、高频纹理）的恢复能力。研究问题是：如何依据扩散噪声
+等级与局部观测支持，自适应调节不同尺度、不同方向的频率特征。
+
+硬性边界：
+
+1. 任务是 SST **重建**（gap filling），不是预测。
+2. 保留条件扩散框架，不使用无条件扩散替代。
+3. Pixel-space EDM，不用 VAE/latent diffusion。
+4. 不得预设"高频一定能恢复"；任何关于频率的结论必须有 Step 4 诊断数字支撑。
+5. 三阶段：Stage 1 NSCS(ROMS) 单帧预训练 → Stage 2 LLC 时空（Temporal Adapter）→
+   Stage 3 JAXA 真实卫星自监督适配。
+
+## 2. 数据事实（2026-12-04 核实，改动前先复核）
+
+| 源 | 路径 | 说明 |
+|---|---|---|
+| NSCS (ROMS/COAWST) | `/data/NSCS_ocean_data` | 静态网格 `NSCS_expandgrdV3.nc` + `dyn/coawst_avg_*.nc` 10592 个逐日文件 |
+| MUR | `/data/sst_data/sst_missing_value_imputation/Jaxa_Vaild/mur_sst` | `raw/YYYYMM/DD/*.nc` 全球 0.01°，逐日 |
+| LL C4320 | `.../mitgcm_llc4320_sst/south_china_sea_north/layer_XX` | 90 层，**只用表层 `layer_01`（depth 0.5 m）** |
+| JAXA L3 | `/data/sst_data/sst_missing_value_imputation/jaxa_data/jaxa_extract_L3` | 逐小时 0.02°，111–118°E / 15–24°N，451×351 |
+
+- 区域：一律裁到 **NSCS 区域**（用户 2026-12-04 指定），不做全球训练。
+- 单位：NSCS `temp` 为 **°C**（units=Celsius）；LLC `theta` 为 °C；MUR `analysed_sst`
+  为 K（需 −273.15）；JAXA `sea_surface_temperature` 为 K。统一转 °C 后再归一化。
+- 归一化：`x_norm = (x_K − mu) / scale`，mu/scale **保存到 configs**，三阶段沿用同一
+  物理意义；不得每个阶段各写一套。
+- 真值只取**真实观测像素**。NSCS/LLC 是模式输出（无云），可用整场作标签；JAXA 的云下
+  是**未知**，任何阶段都不得当成标签或伪标签。
+
+## 3. 代码与许可
+
+- 主框架：`third_party/edm`（NVlabs/edm, commit `008a4e5316c8e3bfe61a62f874bddba254295afb`），
+  许可证 **CC BY-NC-SA 4.0（非商业）**。复用需保留署名、衍生作品同许可。
+- STeP（zhangbingliang2019/STeP）**仓库内没有 LICENSE 文件**：只允许阅读其思路
+  （零初始化 temporal module、image/video 联合微调），**不得复制代码**。若将来要用，
+  先联系作者取得书面许可。
+- 原则：在 EDM 上增量修改，不重写 preconditioning / loss weighting / sampler。
+  不把 STeP 整包并入，不引入 3D U-Net、Transformer、GAN、Cross-Attention（第一版）。
+
+## 4. 工程纪律
+
+1. 每次改代码必须先说明原因；改完必须做对应 Check（形状/初始化恒等/梯度有限/损失有限）。
+2. 没有 Baseline 不写改进模块；没有频率诊断不下频率结论。
+3. 参数（sigma_data、sigma_min/max、P_mean/P_std、rho、lr、patch、batch）必须先小规模
+   调试再正式训练，不照搬图像任务默认值。
+4. 实验输出命名 `YYYYMMDD_HHMM_阶段_内容`，独立目录 + `config.yaml` + `experiment_summary.md`；
+   禁止 `final2`/`test_new` 之类命名，禁止覆盖旧结果。
+5. 不随意新建文件/目录；能用现有脚本就不写第二份。
+6. **未点明 GPU 不训练**（本机 8×4090 多人共用，先 `nvidia-smi`）。
+7. 只用 `/home/lz/miniconda3/envs/pytorch/bin/python` 跑训练/数据脚本。
+8. 根分区曾满，重定向输出到 `/data1`，不要把大日志写进 `/tmp` 或家目录。
+
+## 5. 绘图规范
+
+所有 SST 场图按 `/data1/user/lz/SST_Data_Imputation/CLAUDE.md` 的
+"SST 场图绘制规范"：RdYlBu_r 共用色标、陆地 `#D6C6A2`、缺失/云 `#B8B8B8`、
+最近邻、北向上、真实经纬度 extent、两行粗体标题、右侧竖直共用 colorbar、
+dpi ≥ 200。样式统一走本项目 `training/plotstyle.py`（未建前先照抄旧仓库
+`SST_Diffusion/code/plotstyle.py`）。
+
+## 6. 阶段推进顺序（未过 Check 不进下一步）
+
+Step0 环境 → Step1 数据清单 → Step2 Dataset → Step3 条件 EDM Baseline →
+Step4 频率诊断 → Step5 频率模块 A/B/C → Step6 Temporal Adapter → Step7 三阶段训练 →
+Step8 参数调试 → Step9 正式实验。每步完成后向用户汇报并等确认。
