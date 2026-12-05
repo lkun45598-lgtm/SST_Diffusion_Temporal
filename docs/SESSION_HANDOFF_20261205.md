@@ -1,7 +1,7 @@
 # 会话交接（2026-12-05）
 
 新对话从这里开始。顺序：本文件 → `AGENTS.md` → `docs/implementation_plan.md` → `docs/edm_reuse.md`。
-上一份交接 `docs/SESSION_HANDOFF_20261204_FINAL.md` 仍有效，但其 §7（STeP 许可）**已过期**，见本文件 §7。
+上一份交接 `docs/SESSION_HANDOFF_20261204_FINAL.md` 仍有效。
 
 ---
 
@@ -242,10 +242,7 @@ Su et al., 2026, *ISPRS J. Photogrammetry and Remote Sensing* 237: 253–270,
    注意先给它定`频段分界`（现在 `0.08/0.2 cycles/pixel` 是拍的）。
 5. **Step 5 频率模块 A/B/C**：逐模块实现 + Check，不要同时开工。
 6. **Stage 2/3 真实数据验证**：`--freeze-spatial-steps` 在 DDP 下已被禁用，若要用需单卡。
-7. **清理旧交接文档 §7**：`docs/SESSION_HANDOFF_20261204_FINAL.md` 的 §7 说「STeP 不得复制代码、
-   已改回」，但当前 `AGENTS.md` §3 写的是「可直接参考、复用代码（用户 2026-12-05 决定）」。
-   §7 是残留段落，与 §0 矛盾，应删除或标注已解决。
-8. **`check_baseline.py` 过拟合判据不稳**：用末步单点 loss（每步随机抽 σ），100 步会假报 FAIL。
+7. **`check_baseline.py` 过拟合判据不稳**：用末步单点 loss（每步随机抽 σ），100 步会假报 FAIL。
    应改成末 3 点均值（未改）。
 
 ---

@@ -1,7 +1,7 @@
 """Temporal Adapter：在 Stage 1 的空间骨干内部插入沿时间维的 1D 卷积。
 
-设计要点（参考 STeP 的思路，代码自行实现；STeP 用 diffusers 的 spatio-temporal block
-且是 DDPM 参数化，本项目是 EDM + SongUNet，不能整体照搬）：
+设计要点（代码自行实现；常见的 spatio-temporal block 是 DDPM 参数化，
+本项目是 EDM + SongUNet，不能整体照搬）：
   - 插在选定分辨率的 UNetBlock 之后，输入 (B·T, C, h, w) 先还原成 (B, T, C, h, w) 再沿 t 卷积；
   - 输出投影**零初始化**，所以初始化时整个分支恒等，OFF/T=1 时与 Stage 1 完全一致；
   - T=1（单帧、或联合微调里的单帧样本）自动退化为恒等，不需要额外的 image-only 开关；

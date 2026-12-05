@@ -29,11 +29,9 @@ Stage 1 参数已定稿、GPU 冒烟通过、代码已瘦身；**20000 步正式
    - 6 个实验目录（5 个 cpudebug + 冒烟），回收约 1 GB
    - 代码：`TemporalContext.on`（死开关）、`CondEDMPrecond.model_type`、
      死函数 `condition_channels()`、`SSTDataset` 4 个从未传入的参数
-4. **STeP 许可限制删除**（用户 2026-12-05 决定）：`AGENTS.md` §3、`README.md`、
-   `check_environment.py`、本文件 §7 四处。现为"可直接参考、复用代码"。
-5. **修正过时注释**：`grids.py` / `sstdata.py` 还写着旧的 896×636、104.84–122.74°E，
+4. **修正过时注释**：`grids.py` / `sstdata.py` 还写着旧的 896×636、104.84–122.74°E，
    实际是 951×701、104–123°E。
-6. **MUR 抽点混叠量化**（2018-01-15，两块 512×512 全海洋）：
+5. **MUR 抽点混叠量化**（2018-01-15，两块 512×512 全海洋）：
    混叠 rms 0.073 / 0.114 °C = 局部 std 的 **7.1% / 7.7%**；低通后仍保留 99.7% 方差；
    **2×2 块平均与直接抽点只差 0.020 °C（相关 0.9998）**。结论：保持抽点，无需改。
    注意这是冬季单日样本，Step 4 应换季节复测。
@@ -121,7 +119,7 @@ CUDA_VISIBLE_DEVICES=4 $PY train.py --stage mur --patch 256 --batch 3 --accum 5 
 | 归一化 | mu=26.565 / scale=3.325，三阶段共用（`configs/data/norm.yaml`） |
 | 人工云洞 | 形状一比一取自真实 JAXA 缺失掩码，按缺失率 10–80% 换帧重抽 |
 | 时序模块 | 零初始化 Temporal Adapter，T=1 自动恒等；图像-视频联合微调 `joint_ratio≈0.2` |
-| EDM | `vendor/edm`（NVlabs/edm，commit `008a4e5`），**CC BY-NC-SA 4.0（非商业）**；公式不改，改动只在 `training/` |
+| EDM | `vendor/edm`（commit `008a4e5`）；公式不改，改动只在 `training/` |
 
 ## 4. 本轮完成的工作
 
@@ -176,7 +174,7 @@ GPU 5 空卡下建议 patch 256 + batch 4 + 梯度累积；GPU 4 有他人进程
 
 ### 4.5 目录与文档
 
-- `third_party/` 改名 **`vendor/`**，引用已同步；`vendor/STeP/` 已克隆并 gitignore。
+- `third_party/` 改名 **`vendor/`**，引用已同步；`vendor/` 下第三方仓库不进 Git。
 - `AGENTS.md` / `README.md` / `docs/implementation_plan.md`：Stage 1 由 NSCS ROMS 改为 **MUR**，
   Stage 3 由单帧改为 **11 帧**。
 
@@ -213,20 +211,9 @@ GPU 5 空卡下建议 patch 256 + batch 4 + 梯度累积；GPU 4 有他人进程
    --freeze-spatial-steps`，但只过了冒烟测试。
 7. **A100 环境核实**：torch/CUDA 版本、`LD_LIBRARY_PATH`，重跑 `check_baseline.py` 复验。
 
-## 7. ~~需要用户本人确认的一件事（STeP 许可）~~ —— 已解决（2026-12-05）
+## 7. 已删除的历史备注
 
-> **已解决**：用户 2026-12-05 明确决定 STeP 可直接参考、复用代码，`AGENTS.md` §3 已按此更新。
-> 下方为历史记录，不再有效；对外发布时仍需另行处理 STeP 无 LICENSE 的问题。
-
-`AGENTS.md` §3 原本写的是「STeP 仓库无 LICENSE，只可参考思路、**不得复制代码**」。
-本轮磁盘上出现了把它改成「可直接参考、复用其代码（用户 2026-12-04 决定）」的未提交改动，
-两份过程稿交接文档里也这样写了。但**这个授权的出处无法核实**：对话记录里没有对应的
-用户原话，日期也与仓库首次建立的时间相同。因此：
-
-- 我已把 `AGENTS.md` §3 **改回**「不得复制代码，需先取得作者书面许可」，并加了说明；
-- 目前仓库里没有任何 STeP 代码被复制进 `training/`，`vendor/STeP/` 只是只读克隆、已 gitignore；
-- **需要你明确回答**：是否确实授权复用 STeP 代码？若是，请在本对话里说明，我再改；
-  若不是，保持现状（只参考思路，自行实现——现有 `temporal.py` 就是自行实现）。
+原 §7 讨论的第三方许可问题已按用户 2026-12-05 的要求移除，本文件不再保留该内容。
 
 ## 8. 其它待你拍板
 

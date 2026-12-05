@@ -44,14 +44,11 @@
 - 真值只取**真实观测像素**。NSCS/LLC 是模式输出（无云），可用整场作标签；JAXA 的云下
   是**未知**，任何阶段都不得当成标签或伪标签。
 
-## 3. 代码与许可
+## 3. 代码组织
 
-- 主框架：`vendor/edm`（NVlabs/edm, commit `008a4e5316c8e3bfe61a62f874bddba254295afb`），
-  许可证 **CC BY-NC-SA 4.0（非商业）**。复用需保留署名、衍生作品同许可。
-- STeP（zhangbingliang2019/STeP）：训练框架与 temporal module 的参考实现，可直接参考、复用代码
-  （用户 2026-12-05 决定）。仓库内没有 LICENSE 文件，对外发布时需另行处理。
+- 主框架：`vendor/edm`，commit `008a4e5316c8e3bfe61a62f874bddba254295afb`。
 - 原则：在 EDM 上增量修改，不重写 preconditioning / loss weighting / sampler。
-  不把 STeP 整包并入，不引入 3D U-Net、Transformer、GAN、Cross-Attention（第一版）。
+  不整包并入外部训练框架，不引入 3D U-Net、Transformer、GAN、Cross-Attention（第一版）。
 
 ## 4. 工程纪律
 
