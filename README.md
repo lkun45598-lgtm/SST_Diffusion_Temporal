@@ -35,7 +35,7 @@
 ## 目录
 
 ```
-vendor/edm/    NVlabs/edm 官方代码（CC BY-NC-SA 4.0），只读，不就地改
+vendor/edm/         EDM 基础代码，只读，不就地改
 training/           本项目新增模块：dataset / cond_edm / temporal / cloudmask / grids / plotstyle
 scripts/            build_cache, build_target_mask, check_cache/dataset/cloudmask/baseline/
                     temporal/alignment, compute_norm_stats
@@ -53,14 +53,6 @@ python train.py --stage mur --patch 256 --batch 3 --accum 5 --steps 20000
 ```
 
 GPU 共用：启动训练前先 `nvidia-smi`，未点明卡号不训练。
-
-## 代码来源与许可
-
-- NVIDIA EDM：`https://github.com/NVlabs/edm`，commit `008a4e5`，**CC BY-NC-SA 4.0**。
-  本项目的派生代码继承该许可，仅限非商业研究使用，需保留署名。
-- STeP：`https://github.com/zhangbingliang2019/STeP`，训练框架与 temporal module 的参考实现，
-  可直接参考、复用代码（用户 2026-12-05 决定）。该仓库无 LICENSE 文件，对外发布时需另行处理。
-- DIRECT / AsyDM-SST：仅作 SST 处理与评价方式参考，不作为代码基座。
 
 ## 硬性规则
 
