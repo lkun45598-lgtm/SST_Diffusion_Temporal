@@ -1,11 +1,11 @@
 # EDM 复用与改造清单
 
-来源：`https://github.com/NVlabs/edm`，clone 在 `third_party/edm`，commit
+来源：`https://github.com/NVlabs/edm`，clone 在 `vendor/edm`，commit
 `008a4e5316c8e3bfe61a62f874bddba254295afb`（2024-03-16，"Fix a DDP consistency issue
 with PyTorch 2.1"）。许可证 `LICENSE.txt`：**CC BY-NC-SA 4.0（非商业、署名、相同方式共享）**。
 本项目所有派生代码继承该许可。
 
-原则：`third_party/edm` 保持只读快照，改动全部在本项目 `training/` 与 `scripts/` 里，
+原则：`vendor/edm` 保持只读快照，改动全部在本项目 `training/` 与 `scripts/` 里，
 通过 import 或拷贝-修改的方式落地，便于对照原始实现。
 
 ## A. 直接复用（不改，import 或原样拷贝）

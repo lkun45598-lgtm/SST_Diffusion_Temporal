@@ -24,8 +24,8 @@
 2. 保留条件扩散框架，不使用无条件扩散替代。
 3. Pixel-space EDM，不用 VAE/latent diffusion。
 4. 不得预设"高频一定能恢复"；任何关于频率的结论必须有 Step 4 诊断数字支撑。
-5. 三阶段：Stage 1 NSCS(ROMS) 单帧预训练 → Stage 2 LLC 时空（Temporal Adapter）→
-   Stage 3 JAXA 真实卫星自监督适配。
+5. 三阶段：Stage 1 MUR 单帧预训练 → Stage 2 LLC 11 帧时空（Temporal Adapter）→
+   Stage 3 JAXA 11 帧真实卫星自监督适配（云洞形状取自真实 JAXA 缺失掩码）。
 
 ## 2. 数据事实（2026-12-04 核实，改动前先复核）
 
@@ -46,11 +46,10 @@
 
 ## 3. 代码与许可
 
-- 主框架：`third_party/edm`（NVlabs/edm, commit `008a4e5316c8e3bfe61a62f874bddba254295afb`），
+- 主框架：`vendor/edm`（NVlabs/edm, commit `008a4e5316c8e3bfe61a62f874bddba254295afb`），
   许可证 **CC BY-NC-SA 4.0（非商业）**。复用需保留署名、衍生作品同许可。
-- STeP（zhangbingliang2019/STeP）**仓库内没有 LICENSE 文件**：只允许阅读其思路
-  （零初始化 temporal module、image/video 联合微调），**不得复制代码**。若将来要用，
-  先联系作者取得书面许可。
+- STeP（zhangbingliang2019/STeP）：训练框架与 temporal module 的参考实现，可直接参考、复用代码
+  （用户 2026-12-05 决定）。仓库内没有 LICENSE 文件，对外发布时需另行处理。
 - 原则：在 EDM 上增量修改，不重写 preconditioning / loss weighting / sampler。
   不把 STeP 整包并入，不引入 3D U-Net、Transformer、GAN、Cross-Attention（第一版）。
 

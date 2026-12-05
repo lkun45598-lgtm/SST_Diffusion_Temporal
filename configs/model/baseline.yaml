@@ -1,0 +1,41 @@
+# 条件 EDM Baseline（Step 3）
+# 骨干：EDM 的 SongUNet（vendor/edm, commit 008a4e5），改动只有输入/输出通道。
+# 公式：c_skip / c_out / c_in / c_noise 与 λ(σ) 均照 EDM 原文，不调。
+# sigma_data = 归一化后训练信号的 std。norm.yaml 的 scale(=3.325) 就是 MUR 海域像素的
+# 全局 std，所以按构造 std(x_norm)=1.0；实测抽样 0.99 确认。2026-12-04 复核：
+# 原占位值 0.81 与任何可复现量都对不上（全张量填零 std=0.64、patch 局部 std=0.31–0.42、
+# 海域全局 std=0.99），已改正。改后 σ=σd=1 处 c_skip=0.5、c_out=c_in=0.707，回到 EDM 标准形态。
+# Stage 2/3 沿用同一 σd（LLC 归一化后 std≈0.86，不改预条件，只在报告里注明）。
+# 详见 outputs/reports/stage1_params.md。
+
+img_channels: 1          # X_sigma 单通道
+cond_channels: 3         # y·V, V, E
+
+sigma_data: 1.0
+# σ_min/σ_max 保留 EDM 原值：相对 σd=1 即 1/500 与 80×，与 EDM(σd=0.5, 0.002/80) 的设计
+# 区间同量级（σ_max≫σd、σ_min≪σd）。归一化单位下 σ_min=0.0067 °C、σ_max=266 °C。
+sigma_min: 0.002
+sigma_max: 80.0
+# log-normal 采样保持 EDM 原值。相对 σd=1：P(σ<0.1σd)=0.18、P(σ<σd)=0.84、P(σ>10σd)=0.002，
+# 中低噪声占比高于按 σd=0.5 缩放后的写法（0.07），对细尺度高频恢复是有利的偏置。
+P_mean: -1.2
+P_std: 1.2
+
+model_channels: 128
+channel_mult: [1, 2, 2, 2]
+num_blocks: 4
+attn_resolutions: [32]
+dropout: 0.10
+embedding_type: positional
+channel_mult_noise: 1
+encoder_type: standard
+decoder_type: standard
+resample_filter: [1, 1]
+
+# 训练（train.py 实际从命令行取 batch/patch，这里只作记录，保持与实测一致）
+lr: 1.0e-4               # EDM 图像任务同量级；等效 batch 只有 16（远小于 EDM 的 512），
+                         # 未做 lr ramp-up；首轮正式训练若 loss 抖动再降一档
+batch_size: 4            # 4090 24 GB：batch 8×256 OOM，batch 4×256 峰值 19.6 GiB
+accum: 4                 # 等效 batch 16；A100 上传完后可放大
+patch: 256
+loss_region: L           # 只在被遮挡处计损（Stage 3 用 L⊆M_real 的版本）

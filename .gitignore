@@ -1,8 +1,15 @@
 cache/
 outputs/experiments/
-third_party/edm/
+vendor/edm/
 __pycache__/
 *.pyc
 *.npy
 *.pt
 *.pkl
+vendor/STeP/
+
+# 图与大日志不进 Git（AGENTS.md §0）
+outputs/reports/**/*.png
+outputs/reports/**/*.pdf
+outputs/reports/transfer.log
+outputs/reports/cache_logs/

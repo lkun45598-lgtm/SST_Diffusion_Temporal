@@ -1,0 +1,28 @@
+参数量 61.8 M，patch 256，batch 16，frames 1
+显存起始 0.2 GiB，峰值预留 0.3 GiB
+Traceback (most recent call last):
+  File "/data1/user/lz/SST_Diffusion_Temperol/scripts/smoke_train.py", line 44, in <module>
+    loss, sig = edm_loss(net, x, cond, L)
+  File "/data1/user/lz/SST_Diffusion_Temperol/training/cond_edm.py", line 80, in edm_loss
+    D = net(x + n, sigma, cond)
+  File "/home/lz/miniconda3/envs/pytorch/lib/python3.10/site-packages/torch/nn/modules/module.py", line 1736, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+  File "/home/lz/miniconda3/envs/pytorch/lib/python3.10/site-packages/torch/nn/modules/module.py", line 1747, in _call_impl
+    return forward_call(*args, **kwargs)
+  File "/data1/user/lz/SST_Diffusion_Temperol/training/cond_edm.py", line 65, in forward
+    F_x = self.model(inp, c_noise.flatten(), class_labels=None)
+  File "/home/lz/miniconda3/envs/pytorch/lib/python3.10/site-packages/torch/nn/modules/module.py", line 1736, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+  File "/home/lz/miniconda3/envs/pytorch/lib/python3.10/site-packages/torch/nn/modules/module.py", line 1747, in _call_impl
+    return forward_call(*args, **kwargs)
+  File "/data1/user/lz/SST_Diffusion_Temperol/vendor/edm/training/networks.py", line 345, in forward
+    x = block(x, emb) if isinstance(block, UNetBlock) else block(x)
+  File "/home/lz/miniconda3/envs/pytorch/lib/python3.10/site-packages/torch/nn/modules/module.py", line 1736, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+  File "/home/lz/miniconda3/envs/pytorch/lib/python3.10/site-packages/torch/nn/modules/module.py", line 1747, in _call_impl
+    return forward_call(*args, **kwargs)
+  File "/data1/user/lz/SST_Diffusion_Temperol/vendor/edm/training/networks.py", line 175, in forward
+    x = silu(self.norm1(x.add_(params)))
+  File "/home/lz/miniconda3/envs/pytorch/lib/python3.10/site-packages/torch/nn/functional.py", line 2380, in silu
+    return torch._C._nn.silu(input)
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 64.00 MiB. GPU 0 has a total capacity of 23.60 GiB of which 33.88 MiB is free. Including non-PyTorch memory, this process has 23.55 GiB memory in use. Of the allocated memory 23.00 GiB is allocated by PyTorch, and 104.28 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)

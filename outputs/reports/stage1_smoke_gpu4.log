@@ -1,0 +1,33 @@
+stage mur patch 256 frames 1 batch 3x5 lr 0.0001 参数量 61.8M （空间 61.8M + 时序 0.00M）joint_ratio 0.2
+step 10/300 loss 0.9133 σ̄ 0.35 1824 ms/step mem 15.3GiB
+step 20/300 loss 0.6874 σ̄ 0.09 1795 ms/step mem 15.3GiB
+step 30/300 loss 0.3989 σ̄ 0.58 1810 ms/step mem 15.3GiB
+step 40/300 loss 0.3270 σ̄ 0.15 1817 ms/step mem 15.3GiB
+step 50/300 loss 0.1949 σ̄ 0.88 1838 ms/step mem 15.3GiB
+step 60/300 loss 0.1721 σ̄ 0.36 1851 ms/step mem 15.3GiB
+step 70/300 loss 0.1641 σ̄ 0.22 1870 ms/step mem 15.3GiB
+step 80/300 loss 0.1165 σ̄ 0.37 1887 ms/step mem 15.3GiB
+step 90/300 loss 0.1351 σ̄ 0.32 1900 ms/step mem 15.3GiB
+step 100/300 loss 0.1134 σ̄ 0.51 1911 ms/step mem 15.3GiB
+step 110/300 loss 0.1245 σ̄ 0.55 1918 ms/step mem 15.3GiB
+step 120/300 loss 0.1133 σ̄ 0.81 1924 ms/step mem 15.3GiB
+step 130/300 loss 0.1150 σ̄ 0.60 1926 ms/step mem 15.3GiB
+step 140/300 loss 0.1141 σ̄ 0.42 1925 ms/step mem 15.3GiB
+step 150/300 loss 0.1002 σ̄ 0.19 1930 ms/step mem 15.3GiB
+step 160/300 loss 0.0819 σ̄ 1.07 1942 ms/step mem 15.3GiB
+step 170/300 loss 0.1044 σ̄ 0.42 1945 ms/step mem 15.3GiB
+step 180/300 loss 0.0864 σ̄ 1.76 1947 ms/step mem 15.3GiB
+step 190/300 loss 0.0697 σ̄ 0.48 1949 ms/step mem 15.3GiB
+step 200/300 loss 0.0743 σ̄ 0.19 1947 ms/step mem 15.3GiB
+step 210/300 loss 0.0619 σ̄ 0.25 1940 ms/step mem 15.3GiB
+step 220/300 loss 0.0498 σ̄ 0.24 1937 ms/step mem 15.3GiB
+step 230/300 loss 0.0632 σ̄ 1.31 1935 ms/step mem 15.3GiB
+step 240/300 loss 0.0771 σ̄ 0.23 1935 ms/step mem 15.3GiB
+step 250/300 loss 0.0568 σ̄ 0.74 1930 ms/step mem 15.3GiB
+step 260/300 loss 0.0536 σ̄ 0.46 1930 ms/step mem 15.3GiB
+step 270/300 loss 0.0576 σ̄ 0.24 1928 ms/step mem 15.3GiB
+step 280/300 loss 0.0651 σ̄ 0.74 1924 ms/step mem 15.3GiB
+step 290/300 loss 0.0588 σ̄ 0.17 1921 ms/step mem 15.3GiB
+step 300/300 loss 0.0684 σ̄ 0.48 1920 ms/step mem 15.3GiB
+- 时序 关，frames 1，联合微调单帧 batch 次数 0 | - 目录：`20261204_1322_mur_smoke` | - 步数 300（0→300），等效 batch 15
+输出目录 /data1/user/lz/SST_Diffusion_Temperol/outputs/experiments/20261204_1322_mur_smoke

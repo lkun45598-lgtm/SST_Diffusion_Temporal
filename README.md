@@ -4,19 +4,19 @@
 缺失区，研究重点是**按扩散噪声等级与局部观测支持自适应调节不同尺度/方向的频率特征**，
 以改善细尺度结构的重建。
 
-## 状态（2026-12-04）
+## 状态（2026-12-05）
 
-- Step 0 环境检查：完成（8×RTX 4090 24 GB，本机训练）。
-- Step 1 数据清单：完成初版（见 `outputs/reports/data_inventory.md`）。
-- 下一步：Step 2 建立 Dataset（NSCS 网格裁剪 + 归一化 + 掩码）。
+- Step 0–3 完成：环境、数据清单、缓存（三源）、Dataset、条件 EDM Baseline 均通过 Check。
+- Stage 1 参数已定稿（σd=1.0，见 `outputs/reports/stage1_params.md`），300 步冒烟通过。
+- 下一步：Stage 1 正式训练（20000 步）→ Step 4 频率诊断。
 
 ## 三阶段
 
 | 阶段 | 数据 | 任务 |
 |---|---|---|
-| Stage 1 | NSCS ROMS 逐日 SST | 单帧条件 EDM 预训练（学空间多尺度先验） |
+| Stage 1 | MUR 逐日 L4 SST | 单帧条件 EDM 预训练（学空间多尺度先验） |
 | Stage 2 | LLC4320 表层逐小时 | 加零初始化 Temporal Adapter，11 帧联合重建 |
-| Stage 3 | JAXA L3 真实卫星 | 自监督适配：只用真实有效观测，人工遮挡处算损失 |
+| Stage 3 | JAXA L3C 11 帧真实卫星 | 自监督适配：只用真实有效观测，人工遮挡处算损失 |
 
 ## 数据（只读，不修改原始数据）
 
@@ -35,12 +35,13 @@
 ## 目录
 
 ```
-third_party/edm/    NVlabs/edm 官方代码（CC BY-NC-SA 4.0），只读，不就地改
-training/           本项目新增模块：conditioning / temporal / frequency / wavelet / plotstyle
-scripts/            check_environment.py, check_data.py, 未来的 run_experiment.sh
-configs/            data / model / experiments 的 yaml
+vendor/edm/    NVlabs/edm 官方代码（CC BY-NC-SA 4.0），只读，不就地改
+training/           本项目新增模块：dataset / cond_edm / temporal / cloudmask / grids / plotstyle
+scripts/            build_cache, build_target_mask, check_cache/dataset/cloudmask/baseline/
+                    temporal/alignment, compute_norm_stats
+configs/            data / model 的 yaml
 docs/               implementation_plan.md, data_protocol.md, edm_reuse.md
-outputs/            reports/（数据清单、诊断）、experiments/<YYYYMMDD_HHMM_阶段_内容>/
+outputs/            reports/（数据清单、Check 报告）、experiments/<YYYYMMDD_HHMM_阶段_内容>/
 cache/              预处理缓存（npy/memmap），不进 Git
 ```
 
@@ -48,8 +49,7 @@ cache/              预处理缓存（npy/memmap），不进 Git
 
 ```bash
 /home/lz/miniconda3/envs/pytorch/bin/python      # py3.10, torch 2.5.1+cu121, xarray, netCDF4
-python scripts/check_environment.py
-python scripts/check_data.py --out outputs/reports
+python train.py --stage mur --patch 256 --batch 3 --accum 5 --steps 20000
 ```
 
 GPU 共用：启动训练前先 `nvidia-smi`，未点明卡号不训练。
@@ -58,8 +58,8 @@ GPU 共用：启动训练前先 `nvidia-smi`，未点明卡号不训练。
 
 - NVIDIA EDM：`https://github.com/NVlabs/edm`，commit `008a4e5`，**CC BY-NC-SA 4.0**。
   本项目的派生代码继承该许可，仅限非商业研究使用，需保留署名。
-- STeP：`https://github.com/zhangbingliang2019/STeP`，**仓库无 LICENSE 文件**，
-  因此只借鉴结构思想，不复制代码。
+- STeP：`https://github.com/zhangbingliang2019/STeP`，训练框架与 temporal module 的参考实现，
+  可直接参考、复用代码（用户 2026-12-05 决定）。该仓库无 LICENSE 文件，对外发布时需另行处理。
 - DIRECT / AsyDM-SST：仅作 SST 处理与评价方式参考，不作为代码基座。
 
 ## 硬性规则

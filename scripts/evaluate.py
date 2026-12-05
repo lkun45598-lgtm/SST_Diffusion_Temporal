@@ -1,0 +1,227 @@
+"""评估与频率诊断（Step 4）。固定验证样本 + 指标 + 低/中/高频分解。
+
+指标口径照 `/data1/user/lz/SST_Data_Imputation/Data_Imputation/inference/evaluate.py::calculate_metrics`：
+只在 L（被遮挡、有真值）区计算，统一转 °C，输出 mae / rmse / vrmse / max_error / gt_std / num_pixels。
+频率诊断按 AGENTS.md Step 4 的要求：按 σ 分层，统计径向 PSD、小波 LH/HL/HH 子带能量、
+梯度幅值与方向误差。**没有这个脚本的数字就不能下任何关于频率的结论。**
+
+用法:
+  python scripts/evaluate.py --ckpt outputs/experiments/XXX/ckpt_last.pt --mode denoise --n 8
+  python scripts/evaluate.py --ckpt outputs/experiments/XXX/ckpt_last.pt --mode sample  --n 8 --steps 32
+  python scripts/evaluate.py --ckpt ... --mode denoise --n 8 --device cpu   # 不占 GPU
+
+两个 mode：
+  denoise  固定 σ 网格，量化 D(x+σn) 在不同噪声等级下的恢复能力（分层诊断的核心）
+  sample   Heun 端到端采样，给出真实重建质量（无 σ 分层，附 PSD/子带）
+
+注意：验证样本由 (VAL_SEED, 下标) 完全确定，跨次运行、跨 checkpoint 可比。
+"""
+import argparse, importlib.util, json, os, sys
+
+import numpy as np
+import pywt
+import torch
+import yaml
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+from training.cond_edm import build_model, heun_sample
+from training.dataset import SSTDataset, load_norm
+
+# vendor/edm 被 cond_edm 插进 sys.path 后，`import train` 会命中 vendor/edm/train.py，
+# 所以按路径加载本项目入口，只借它的 make_cond。
+def _load_make_cond():
+    sp = importlib.util.spec_from_file_location("proj_train", os.path.join(ROOT, "train.py"))
+    m = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(m)
+    return m.make_cond
+
+
+VAL_SEED = 20261205          # 固定验证集种子，改了所有历史数字就不可比
+SIGMAS = [0.03, 0.1, 0.3, 1.0, 3.0, 10.0, 30.0]
+
+
+# --------------------------------------------------------------------------- 指标
+def calculate_metrics(pred_c, gt_c, mask):
+    """口径照参考项目：只在 mask 内、输入已是 °C。mask 为布尔。"""
+    valid = mask & np.isfinite(pred_c) & np.isfinite(gt_c)
+    if not valid.any():
+        return dict(mae=np.nan, rmse=np.nan, vrmse=np.nan, max_error=np.nan,
+                    gt_std=np.nan, num_pixels=0)
+    p, g = pred_c[valid], gt_c[valid]
+    mae = float(np.abs(p - g).mean())
+    rmse = float(np.sqrt(((p - g) ** 2).mean()))
+    gt_std = float(np.std(g))
+    return dict(mae=mae, rmse=rmse,
+                vrmse=(rmse / gt_std) if gt_std > 0 else np.nan,
+                max_error=float(np.abs(p - g).max()),
+                gt_std=gt_std, num_pixels=int(valid.sum()))
+
+
+def radial_psd(field, mask, nbins=24):
+    """二维功率谱按径向波数分箱（只取 mask 内均值去直流），返回 (k, psd) 归一化到总方差。"""
+    f = np.where(mask, field - field[mask].mean(), 0.0) if mask.any() else field
+    P = np.abs(np.fft.fft2(f)) ** 2 / f.size
+    P = np.fft.fftshift(P)
+    h, w = f.shape
+    ky = np.fft.fftshift(np.fft.fftfreq(h))[:, None]
+    kx = np.fft.fftshift(np.fft.fftfreq(w))[None, :]
+    k = np.sqrt(kx ** 2 + ky ** 2)
+    edges = np.linspace(0, 0.5, nbins + 1)
+    idx = np.clip(np.digitize(k.ravel(), edges) - 1, 0, nbins - 1)
+    pk, pk_sum = P.ravel(), np.bincount(idx, weights=P.ravel(), minlength=nbins)
+    cnt = np.bincount(idx, minlength=nbins)
+    psd = np.where(cnt > 0, pk_sum / np.maximum(cnt, 1), 0.0)
+    return 0.5 * (edges[:-1] + edges[1:]), psd
+
+
+def wavelet_bands(field, mask, wavelet="db2"):
+    """一层 2D 小波分解，返回 LH/HL/HH 子带能量。
+
+    pywt 返回 (cA, (cH, cV, cD))；跨行/跨列高通对应图像处理记号的 LH/HL，对角为 HH。
+    子带能量对命名不敏感（三种排列只是两两交换），结论只看相对大小。
+    field 已按 mask 外置零，预测与真值用同一掩码，边界伪影在一阶上相互抵消。
+    """
+    cA, (cH, cV, cD) = pywt.dwt2(np.where(mask, field, 0.0), wavelet)
+    return {name: float((c ** 2).mean()) for name, c in (("LH", cH), ("HL", cV), ("HH", cD))}
+
+
+def gradient_stats(pred, gt, mask):
+    """梯度幅值误差与方向误差（度）。
+
+    方向误差取 [0°,180°) 的有向差：梯度方向相差 180° 视为同一条锋面，不该算错。
+    """
+    def grad(f):
+        gy, gx = np.gradient(np.where(mask, f, 0.0))
+        return np.hypot(gx, gy), np.arctan2(gy, gx)
+
+    mag_p, ang_p = grad(pred)
+    mag_g, ang_g = grad(gt)
+    sel = mask
+    if not sel.any():
+        return dict(mag_abs_err=np.nan, mag_rel_err=np.nan, ang_err_deg=np.nan)
+    d_ang = np.abs(ang_p - ang_g)
+    d_ang = np.minimum(d_ang, np.pi - d_ang)              # 折叠到 [0, π/2]
+    gmag = mag_g[sel]
+    return dict(mag_abs_err=float(np.abs(mag_p - mag_g)[sel].mean()),
+                mag_rel_err=float((np.abs(mag_p - mag_g)[sel].mean()
+                                   / max(float(gmag.mean()), 1e-12))),
+                ang_err_deg=float(np.degrees(d_ang[sel]).mean()))
+
+
+def band_energy(field, mask):
+    """低/中/高频能量占比（径向波数三段），只在 mask 内。"""
+    k, psd = radial_psd(field, mask)
+    tot = psd.sum()
+    if tot <= 0:
+        return dict(lo=np.nan, mid=np.nan, hi=np.nan)
+    lo, mid = k < 0.08, (k >= 0.08) & (k < 0.2)
+    return dict(lo=float(psd[lo].sum() / tot), mid=float(psd[mid].sum() / tot),
+                hi=float(psd[~(lo | mid)].sum() / tot))
+
+
+# --------------------------------------------------------------------------- 主流程
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ckpt", required=True)
+    ap.add_argument("--mode", choices=["denoise", "sample"], default="denoise")
+    ap.add_argument("--n", type=int, default=8, help="固定验证样本数")
+    ap.add_argument("--steps", type=int, default=32, help="sample 模式的 Heun 步数")
+    ap.add_argument("--sigma-max", type=float, default=0.0, help="0 = 用 checkpoint 内的值")
+    ap.add_argument("--sigma-min", type=float, default=0.0, help="0 = 用 checkpoint 内的值")
+    ap.add_argument("--reinject", action="store_true", help="G1：每步把观测区钉回 y+σε")
+    ap.add_argument("--resample", type=int, default=1, help="G2：每个噪声级遍历次数（需 --reinject）")
+    ap.add_argument("--patch", type=int, default=0, help="0 = 用 checkpoint 里的 patch")
+    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--weights", choices=["model", "ema"], default="model",
+                    help="评估哪套权重；EMA 半衰期 500 kimg 在等效 batch 16 下 2 万步仍残留 64% 初始化，默认用 model")
+    ap.add_argument("--tag", default="")
+    a = ap.parse_args()
+
+    dev = torch.device(a.device)
+    ck = torch.load(a.ckpt, map_location=dev, weights_only=False)
+    cfg = ck.get("config", {})
+    patch = a.patch or int(cfg.get("patch", 256))
+    stage = cfg.get("stage", "mur")
+
+    net, _ = build_model(img_resolution=patch)
+    sd = ck[a.weights] if a.weights in ck else ck["model"]
+    net.load_state_dict({**net.state_dict(), **sd}, strict=False)
+    net = net.to(dev).eval()
+    scale = cfg.get("norm_scale") or load_norm()[1]   # B1 起逐样本中心化需配套的 patch 内 std
+    print(f"载入 {a.ckpt} @ step {ck.get('step')}，stage {stage}，patch {patch}，"
+          f"{sum(p.numel() for p in net.parameters())/1e6:.1f}M", flush=True)
+
+    center = cfg.get("center", "global")             # 旧 ckpt 无此字段 = 全局中心
+    ds = SSTDataset(stage, patch=patch, frames=1, length=10 ** 6, seed=VAL_SEED, center=center)
+    print(f"归一化中心 {center}", flush=True)
+    make_cond = _load_make_cond()
+    rows = []
+
+    for i in range(a.n):
+        batch = {k: (v[None] if torch.is_tensor(v) else v) for k, v in ds[i].items()}
+        x, cond, L = (t.to(dev) for t in make_cond(batch))
+        mask_np = L[0, 0].cpu().numpy() > 0.5
+        mu = float(batch["mu"])                       # 逐样本中心（global 时即全局常数）
+        gt_c = x[0, 0].cpu().numpy() * scale + mu
+
+        preds = {}
+        if a.mode == "denoise":
+            g = torch.Generator(device=dev).manual_seed(1000 + i)
+            noise = torch.randn(x.shape, generator=g, device=dev)
+            for s in SIGMAS:                       # 同一个噪声方向，只改幅度 → 可分层对比
+                sig = torch.full((x.shape[0],), s, device=dev)
+                with torch.no_grad():
+                    preds[s] = net(x + s * noise, sig, cond, frames=1)
+        else:
+            with torch.no_grad():
+                kw = {}
+                if a.sigma_max: kw["sigma_max"] = a.sigma_max
+                if a.sigma_min: kw["sigma_min"] = a.sigma_min
+                preds["sample"] = heun_sample(net, cond, x.shape, steps=a.steps, seed=1000 + i,
+                                              reinject=a.reinject, resample=a.resample, **kw)
+
+        for key, p in preds.items():
+            pc = p[0, 0].cpu().numpy() * scale + mu
+            m = calculate_metrics(pc, gt_c, mask_np)
+            fq = dict(band_energy(pc, mask_np))
+            fq.update(wavelet_bands(pc, mask_np))
+            fq.update({f"gt_{k}": v for k, v in {**band_energy(gt_c, mask_np),
+                                                 **wavelet_bands(gt_c, mask_np)}.items()})
+            fq.update(gradient_stats(pc, gt_c, mask_np))
+            rows.append(dict(sample=i, key=key, **m, **fq))
+
+    outdir = os.path.join(ROOT, "outputs", "reports", "eval")
+    os.makedirs(outdir, exist_ok=True)
+    tag = a.tag or f"{stage}_{a.mode}"
+    json.dump(rows, open(os.path.join(outdir, f"{tag}.json"), "w"), ensure_ascii=False, indent=1)
+    md = [f"# 评估 / {stage} / {a.mode}", "",
+          f"- checkpoint：`{os.path.basename(a.ckpt)}` @ step {ck.get('step')}",
+          f"- 固定验证样本 {a.n} 个（seed {VAL_SEED}，与历史结果可比）",
+          f"- 指标只在 L（被遮挡且有真值）区、单位 °C", ""]
+    if a.mode == "denoise":
+        md += ["## 按 σ 分层", "", "| σ | RMSE | MAE | VRMSE | 梯度相对误差 | 方向误差(°) | 高频占比 | HH 子带 |",
+               "|---|---|---|---|---|---|---|---|"]
+        for j, s in enumerate(SIGMAS):
+            sel = [r for r in rows if r["key"] == s]
+            if not sel: continue
+            f = lambda k: float(np.nanmean([r[k] for r in sel]))
+            md.append(f"| {s:g} | {f('rmse'):.3f} | {f('mae'):.3f} | {f('vrmse'):.3f} | "
+                      f"{f('mag_rel_err'):.3f} | {f('ang_err_deg'):.2f} | "
+                      f"{f('hi'):.3f} | {f('HH'):.4f} |")
+    else:
+        sel = rows
+        f = lambda k: float(np.nanmean([r[k] for r in sel]))
+        md += ["## 端到端采样", "",
+               f"- RMSE {f('rmse'):.3f} °C，MAE {f('mae'):.3f} °C，VRMSE {f('vrmse'):.3f}",
+               f"- 梯度相对误差 {f('mag_rel_err'):.3f}，方向误差 {f('ang_err_deg'):.2f}°",
+               f"- 高频占比 预测 {f('hi'):.3f} / 真值 {f('gt_hi'):.3f}",
+               f"- HH 子带 预测 {f('HH'):.4f} / 真值 {f('gt_HH'):.4f}"]
+    path = os.path.join(outdir, f"{tag}.md")
+    open(path, "w").write("\n".join(md) + "\n")
+    print("\n".join(md))
+    print(f"\n写出 {path}")
+
+
+if __name__ == "__main__":
+    main()

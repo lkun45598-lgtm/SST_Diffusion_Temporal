@@ -1,0 +1,329 @@
+"""训练入口：条件 EDM，三阶段共用（stage 决定数据源与掩码语义）。
+
+用法:
+  python train.py --stage mur  --steps 20000 --batch 4 --accum 4          # 单卡
+  torchrun --nproc_per_node=4 train.py --stage mur --batch 4 --accum 4    # 多卡 DDP
+  python train.py --stage llc  --frames 11 --resume <ckpt>     # Stage 2（Temporal Adapter 见 Step 6）
+  python train.py --stage jaxa --frames 11 --resume <ckpt>     # Stage 3
+
+输出目录（AGENTS.md §4.4）: outputs/experiments/YYYYMMDD_HHMM_<stage>_<tag>/
+  config.yaml、train.log、ckpt_last.pt、experiment_summary.md
+
+不变式：
+  - 条件通道只有 y·V、V、E 三个，进网络输入不进 EDM 预条件；
+  - 损失只在 L=1 处计（L 由 Dataset 保证 ⊆ 可信观测）；
+  - 参数按 EDM 原式，不改 preconditioning / loss weighting。
+
+DDP（只在 WORLD_SIZE>1 时启用，单卡路径行为与之前逐字节一致）：
+  - 数据：SSTDataset 是无限流式采样（按下标哈希出样本），不能用 DistributedSampler，
+    改成每个 rank 用不同 seed，各 rank 下标序列相同但取到的样本不同。
+  - 梯度累积：前 accum-1 次 backward 在 no_sync 里只累加本地梯度，最后一次在 no_sync
+    外触发一次 all-reduce；联合微调的额外 backward 顺带当最后一次。
+  - 权重同步：DDP all-reduce 梯度后各 rank 梯度相同 → 权重相同 → EMA 也相同，
+    但只有 rank0 落盘。
+  - 联合微调的触发判定必须各 rank 一致，否则 rank 间步调不同会死锁；rng 用固定 seed
+    初始化、每步恰好消耗一次，所以状态天然一致。
+"""
+import argparse, contextlib, os, sys, time
+from datetime import datetime
+
+import numpy as np
+import torch
+import torch.distributed as dist
+import yaml
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, ROOT)
+from training.cond_edm import build_model, edm_loss
+from training.dataset import SSTDataset
+from training.temporal import attach_temporal
+
+
+class EMA:
+    """EDM 风格的权重滑动平均，只作用于浮点参数。"""
+
+    def __init__(self, module, halflife_kimg=500.0, batch=1):
+        self.module = module
+        self.decay = 0.5 ** (batch / (halflife_kimg * 1000))
+        self.shadow = {k: v.detach().clone().float()
+                       for k, v in module.state_dict().items() if v.dtype.is_floating_point}
+
+    @torch.no_grad()
+    def update(self):
+        for k, v in self.module.state_dict().items():
+            if k in self.shadow:
+                self.shadow[k].lerp_(v.detach().float(), 1 - self.decay)
+
+    def state_dict(self):
+        return self.shadow
+
+    def load_state_dict(self, sd):
+        self.shadow = {k: v.float() for k, v in sd.items()}
+
+
+def make_cond(b):
+    """Dataset batch → (x, cond, L)，T 折进 batch 维（第一版 T=1）。"""
+    x = b["x"].flatten(0, 1) if b["x"].dim() == 5 else b["x"]
+    V = b["V"].flatten(0, 1) if b["V"].dim() == 5 else b["V"]
+    E = b["E"].flatten(0, 1) if b["E"].dim() == 5 else b["E"]
+    L = b["L"].flatten(0, 1) if b["L"].dim() == 5 else b["L"]
+    return x, torch.cat([x * V, V, E], dim=1), L
+
+
+def init_dist(a):
+    """按 torchrun 注入的环境变量初始化 NCCL；world<=1 时什么都不做。
+
+    返回 (rank, local_rank, world, ddp)。
+    """
+    world = int(os.environ.get("WORLD_SIZE", 1))
+    if world <= 1 or not dist.is_available():
+        return 0, 0, 1, False
+    local_rank = int(os.environ.get("LOCAL_RANK", a.local_rank if a.local_rank >= 0 else 0))
+    on_cuda = a.device.startswith("cuda")
+    if on_cuda:
+        torch.cuda.set_device(local_rank)
+    # --device cpu 时用 gloo，仅供不占 GPU 的 DDP 逻辑自检
+    dist.init_process_group(backend="nccl" if on_cuda else "gloo",
+                            world_size=world, rank=int(os.environ.get("RANK", 0)))
+    return dist.get_rank(), local_rank, world, True
+
+
+def bcast(obj, src=0):
+    """把 rank0 的值广播给所有 rank（DDP 关闭时原样返回）。"""
+    if not (dist.is_available() and dist.is_initialized()):
+        return obj
+    box = [obj if dist.get_rank() == src else None]
+    dist.broadcast_object_list(box, src=src)
+    return box[0]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--stage", required=True, choices=["mur", "llc", "jaxa"])
+    ap.add_argument("--model-config", default=os.path.join(ROOT, "configs", "model", "baseline.yaml"))
+    ap.add_argument("--frames", type=int, default=1)
+    ap.add_argument("--patch", type=int, default=256)
+    ap.add_argument("--batch", type=int, default=4)
+    ap.add_argument("--accum", type=int, default=4, help="梯度累积，等效 batch = batch×accum")
+    ap.add_argument("--steps", type=int, default=2000)
+    ap.add_argument("--lr", type=float, default=None)
+    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--tag", default="baseline")
+    ap.add_argument("--resume", default="")
+    ap.add_argument("--save-every", type=int, default=500)
+    ap.add_argument("--keep-every", type=int, default=5000,
+                    help="每 N 步另存一份 ckpt_stepXXXXXX.pt（不覆盖），用来画验证曲线判断步数是否够；0 关闭")
+    ap.add_argument("--log-every", type=int, default=20)
+    ap.add_argument("--ratio-min", type=float, default=0.1)
+    ap.add_argument("--ratio-max", type=float, default=0.8)
+    ap.add_argument("--center", choices=["global", "visible"], default="visible",
+                    help="归一化中心：visible=本样本观测均值（2026-12-05 诊断：global 时云洞偏差与 patch 偏离全局 mu 相关 -0.74）")
+    ap.add_argument("--norm-scale", type=float, default=0.0,
+                    help="0 = 用 norm.yaml 的全局 std；--center visible 时必须传 patch 内 std 的 RMS（1.244）")
+    ap.add_argument("--ema-halflife", type=float, default=10.0,
+                    help="EMA 半衰期（kimg）。EDM 原值 500 按 batch 512 设计；等效 batch 16 下 2 万步会残留 64%% 初始化")
+    ap.add_argument("--p-mean", type=float, default=None,
+                    help="训练 σ 的 log-normal 均值；None = 读 model config（baseline.yaml 为 -1.2）")
+    ap.add_argument("--p-std", type=float, default=None,
+                    help="训练 σ 的 log-normal 标准差；None = 读 model config（baseline.yaml 为 1.2）")
+    # 时序（Stage 2/3）
+    ap.add_argument("--temporal", action="store_true", help="挂 Temporal Adapter（Stage 2/3）")
+    ap.add_argument("--temporal-levels", nargs="+", default=["32x32", "16x16"])
+    ap.add_argument("--init-from", default="", help="只载入模型权重（Stage 1 → Stage 2/3），不载入优化器")
+    ap.add_argument("--joint-ratio", type=float, default=0.2,
+                    help="每步以该概率额外训练一个单帧 batch（图像-视频联合微调，防止遗忘空间先验）")
+    ap.add_argument("--freeze-spatial-steps", type=int, default=0,
+                    help="前 N 步只训练 adapter，冻结空间骨干；之后全部放开")
+    ap.add_argument("--local-rank", "--local_rank", dest="local_rank", type=int, default=-1,
+                    help="torchrun 自动注入，手动运行不用管")
+    a = ap.parse_args()
+
+    rank, local_rank, world, ddp = init_dist(a)
+    if ddp:
+        a.device = f"cuda:{local_rank}" if a.device.startswith("cuda") else a.device
+    # 每个 rank 独立的全局 RNG 种子：σ 与扩散噪声各 rank 独立采样。
+    # 注意训练循环里的联合微调判定用的是单独的 np.random.default_rng(0)，
+    # 那条必须各 rank **相同**，否则步调不一致会死锁，别把它和这里混用。
+    torch.manual_seed(42 + rank)
+    np.random.seed(42 + rank)
+
+    net, mcfg = build_model(a.model_config, img_resolution=a.patch)
+    lr = a.lr if a.lr is not None else float(mcfg.get("lr", 1e-4))
+    # 之前 baseline.yaml 的 P_mean/P_std 没传进 edm_loss（用的是函数默认值，数值恰好相同）
+    p_mean = a.p_mean if a.p_mean is not None else float(mcfg.get("P_mean", -1.2))
+    p_std = a.p_std if a.p_std is not None else float(mcfg.get("P_std", 1.2))
+    if a.init_from:
+        ck0 = torch.load(a.init_from, map_location="cpu")
+        sd = ck0["ema"] if "ema" in ck0 else ck0["model"]    # 优先用 EMA 权重作为微调起点
+        miss = net.load_state_dict({**net.state_dict(), **sd}, strict=False)
+        print(f"init from {a.init_from}（{'ema' if 'ema' in ck0 else 'model'}），missing {len(miss.missing_keys)}", flush=True)
+    n_spatial = sum(p.numel() for p in net.parameters())
+    if a.temporal:
+        attach_temporal(net, levels=tuple(a.temporal_levels))
+    n_temporal = sum(p.numel() for p in net.parameters()) - n_spatial
+    net = net.to(a.device).train()
+    spatial_params = [p for n, p in net.named_parameters() if ".temporal." not in n]
+    adapter_params = [p for n, p in net.named_parameters() if ".temporal." in n]
+    inner = net                      # 原始模块：EMA 与 checkpoint 都用它，避免 "module." 前缀
+    if ddp:
+        cuda = a.device.startswith("cuda")
+        net = torch.nn.parallel.DistributedDataParallel(
+            net, device_ids=[local_rank] if cuda else None,
+            output_device=local_rank if cuda else None,
+            broadcast_buffers=False, find_unused_parameters=False)
+    opt = torch.optim.Adam(net.parameters(), lr=lr, betas=(0.9, 0.999), eps=1e-8)
+    # EMA 衰减按全局 batch 算，否则多卡下等效 halflife 会被拉长 world 倍
+    ema = EMA(inner, halflife_kimg=a.ema_halflife, batch=a.batch * a.accum * world)
+
+    # 输出目录名必须各 rank 一致，由 rank0 生成后广播（datetime.now() 各进程不同）
+    out = bcast(os.path.join(ROOT, "outputs", "experiments",
+                             f"{datetime.now():%Y%m%d_%H%M}_{a.stage}_{a.tag}")
+                if rank == 0 else None)
+    if bcast((os.path.isdir(out) and not a.resume) if rank == 0 else None):
+        raise SystemExit(f"输出目录已存在，拒绝覆盖：{out}")
+    os.makedirs(out, exist_ok=True)
+    log = open(os.path.join(out, "train.log"), "a") if rank == 0 else None
+    cfg = dict(stage=a.stage, frames=a.frames, patch=a.patch, batch=a.batch, accum=a.accum,
+               eff_batch=a.batch * a.accum * world, steps=a.steps, lr=lr, device=a.device,
+               world_size=world, ddp=ddp,
+               ratio=[a.ratio_min, a.ratio_max], model=mcfg,
+               temporal=a.temporal, temporal_levels=a.temporal_levels, joint_ratio=a.joint_ratio,
+               freeze_spatial_steps=a.freeze_spatial_steps, init_from=a.init_from,
+               center=a.center, norm_scale=a.norm_scale or None,
+               ema_halflife_kimg=a.ema_halflife, P_mean=p_mean, P_std=p_std)
+    if rank == 0:
+        yaml.safe_dump(cfg, open(os.path.join(out, "config.yaml"), "w"), allow_unicode=True)
+
+    ds = SSTDataset(a.stage, patch=a.patch, frames=a.frames, length=10 ** 6,
+                    ratio=(a.ratio_min, a.ratio_max), seed=rank, center=a.center,
+                    scale=a.norm_scale or None)
+    loader = torch.utils.data.DataLoader(ds, batch_size=a.batch, shuffle=False,
+                                         num_workers=a.workers, drop_last=True,
+                                         persistent_workers=a.workers > 0)
+
+    img_it = None
+    if a.temporal and a.frames > 1 and a.joint_ratio > 0:
+        ds1 = SSTDataset(a.stage, patch=a.patch, frames=1, length=10 ** 6,
+                         ratio=(a.ratio_min, a.ratio_max), seed=12345 + rank, center=a.center,
+                         scale=a.norm_scale or None)
+        img_loader = torch.utils.data.DataLoader(ds1, batch_size=a.batch * a.frames, shuffle=False,
+                                                 num_workers=max(a.workers // 2, 0), drop_last=True,
+                                                 persistent_workers=a.workers > 1)
+        img_it = iter(img_loader)
+    rng = np.random.default_rng(0)
+
+    step0 = 0
+    if a.resume:
+        ck = torch.load(a.resume, map_location=a.device)
+        inner.load_state_dict(ck["model"])
+        opt.load_state_dict(ck["opt"])
+        ema.load_state_dict(ck["ema"]) if "ema" in ck else None
+        step0 = ck.get("step", 0)
+        if rank == 0:
+            print(f"resumed from {a.resume} @ step {step0}", flush=True)
+
+    def logline(s):
+        if rank != 0:
+            return
+        print(s, flush=True)
+        log.write(s + "\n"); log.flush()
+
+    logline(f"归一化 center {a.center} scale {ds.scale:.4f}")
+    logline(f"stage {a.stage} patch {a.patch} frames {a.frames} "
+            f"batch {a.batch}x{a.accum}x{world}卡 lr {lr} 参数量 {(n_spatial+n_temporal)/1e6:.1f}M "
+            f"（空间 {n_spatial/1e6:.1f}M + 时序 {n_temporal/1e6:.2f}M）joint_ratio {a.joint_ratio}")
+
+    t0, step, run, n_img = time.time(), step0, [], 0
+    it = iter(loader)
+
+    def set_freeze(freeze):
+        for p in spatial_params:
+            p.requires_grad_(not freeze)
+
+    if ddp and a.freeze_spatial_steps > 0:
+        raise SystemExit("DDP 不支持 --freeze-spatial-steps：DDP 构造后再改 requires_grad 会让梯度同步死锁。"
+                         "Stage 2/3 如需冻结空间骨干，请单卡跑。")
+
+    def sync_ctx():
+        """梯度累积的非末次 backward 不做 all-reduce。"""
+        return net.no_sync() if ddp else contextlib.nullcontext()
+
+    while step < a.steps:
+        if a.temporal and a.freeze_spatial_steps > 0:
+            set_freeze(step < a.freeze_spatial_steps)          # 先只训 adapter，再整体放开
+        opt.zero_grad(set_to_none=True)
+        # 图像-视频联合微调：以 joint_ratio 的概率再加一个单帧 batch，frames=1 时 adapter 恒等，
+        # 这一项只更新空间骨干，用来防止时序微调把 Stage 1 学到的单帧空间先验冲掉。
+        # 放在累积循环之前并包进 no_sync：该 backward 里 adapter 参数无梯度，若由它触发
+        # DDP all-reduce 会报 unused parameters；由主循环最后一次 backward 统一同步。
+        # rng 固定 seed、每步恰好消耗一次，所以各 rank 判定一致，不会死锁。
+        if img_it is not None and rng.random() < a.joint_ratio:
+            try:
+                b1 = next(img_it)
+            except StopIteration:
+                img_it = iter(img_loader); b1 = next(img_it)
+            x1, c1, L1 = (t.to(a.device, non_blocking=True) for t in make_cond(b1))
+            with sync_ctx():
+                l1, _ = edm_loss(net, x1, c1, L1, P_mean=p_mean, P_std=p_std, frames=1)
+                l1.backward()
+            n_img += 1
+        bl = 0.0
+        for i in range(a.accum):
+            try:
+                b = next(it)
+            except StopIteration:
+                it = iter(loader); b = next(it)
+            x, cond, L = (t.to(a.device, non_blocking=True) for t in make_cond(b))
+            last = i == a.accum - 1
+            with (contextlib.nullcontext() if last else sync_ctx()):
+                loss, sig = edm_loss(net, x, cond, L, P_mean=p_mean, P_std=p_std, frames=a.frames)
+                (loss / a.accum).backward()
+            bl += float(loss) / a.accum
+        torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+        opt.step()
+        ema.update()
+        step += 1
+        run.append(bl)
+        if step % a.log_every == 0:
+            el = time.time() - t0
+            if ddp:                                            # 日志里的 loss 取各 rank 均值
+                m = torch.tensor(float(np.mean(run[-a.log_every:])), device=a.device)
+                dist.all_reduce(m); m = float(m) / world
+            else:
+                m = float(np.mean(run[-a.log_every:]))
+            mem = (f" mem {torch.cuda.max_memory_allocated()/2**30:.1f}GiB"
+                   if torch.cuda.is_available() else "")
+            logline(f"step {step}/{a.steps} loss {m:.4f} σ̄ {float(sig.mean()):.2f} "
+                    f"{(el/(step-step0))*1000:.0f} ms/step{mem}")
+        if (step % a.save_every == 0 or step == a.steps) and rank == 0:
+            ck = dict(model=inner.state_dict(), opt=opt.state_dict(), ema=ema.state_dict(),
+                      step=step, config=cfg)
+            torch.save(ck, os.path.join(out, "ckpt_last.pt"))
+            if a.keep_every and step % a.keep_every == 0:
+                torch.save(ck, os.path.join(out, f"ckpt_step{step:06d}.pt"))
+    if rank == 0:
+        torch.save(dict(model=inner.state_dict(), opt=opt.state_dict(), ema=ema.state_dict(),
+                        step=step, config=cfg), os.path.join(out, "ckpt_last.pt"))
+    if ddp:
+        dist.barrier()
+
+    if rank == 0:
+        first, last = float(np.mean(run[:max(10, len(run) // 20)])), float(np.mean(run[-max(10, len(run) // 50):]))
+        summary = [f"# {a.stage} / {a.tag}", "",
+                   f"- 时序 {'开' if a.temporal else '关'}，frames {a.frames}，联合微调单帧 batch 次数 {n_img}",
+                   f"- 目录：`{os.path.basename(out)}`",
+                   f"- 步数 {step - step0}（{step0}→{step}），等效 batch {a.batch*a.accum*world}"
+                   f"（{a.batch}×{a.accum}×{world}卡）",
+                   f"- 首段损失 {first:.4f} → 末段 {last:.4f}（{first/max(last,1e-9):.2f}×；rank0 本地值）",
+                   f"- 总耗时 {(time.time()-t0)/60:.1f} min",
+                   f"- checkpoint：`ckpt_last.pt`（含 model / opt / ema）"]
+        open(os.path.join(out, "experiment_summary.md"), "w").write("\n".join(summary) + "\n")
+        logline(" | ".join(summary[2:5]))
+        logline(f"输出目录 {out}")
+    if ddp:
+        dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()
