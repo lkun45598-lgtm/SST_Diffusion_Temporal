@@ -159,6 +159,8 @@ def main():
                     help="只统计面积 >= N 像素的云洞连通域（大面积缺失）；0 = 全部")
     ap.add_argument("--k", type=int, default=1,
                     help="每个样本采 K 次取后验均值；K>1 才是确定性插值的公平对手")
+    ap.add_argument("--kbatch", type=int, default=0,
+                    help="K 次采样一次并行几路（0 = 全部 K 路）；显存不够时调小，结果不变")
     a = ap.parse_args()
 
     dev = torch.device(a.device)
@@ -167,7 +169,7 @@ def main():
     patch = a.patch or int(cfg.get("patch", 256))
     stage = a.stage or cfg.get("stage", "mur")
 
-    net, _ = build_model(img_resolution=patch)
+    net, _ = build_model(img_resolution=patch, **({"cond_channels": 4} if cfg.get("global_ctx") else {}))
     sd = ck[a.weights] if a.weights in ck else ck["model"]
     net.load_state_dict({**net.state_dict(), **sd}, strict=False)
     net = net.to(dev).eval()
@@ -216,13 +218,16 @@ def main():
                 if a.sigma_max: kw["sigma_max"] = a.sigma_max
                 if a.sigma_min: kw["sigma_min"] = a.sigma_min
                 K = max(1, a.k)
-                acc = None
-                for kk in range(K):
-                    o = heun_sample(net, cond, x.shape, steps=a.steps,
-                                    seed=1000 + i * 97 + kk,
+                acc = 0
+                kb = max(1, min(a.kbatch or K, K))       # K 路并行：每路独立种子，与串行逐位等价
+                for k0 in range(0, K, kb):
+                    ks = list(range(k0, min(K, k0 + kb)))
+                    o = heun_sample(net, cond.repeat(len(ks), 1, 1, 1),
+                                    (len(ks) * x.shape[0], *x.shape[1:]), steps=a.steps,
+                                    seed=[1000 + i * 97 + kk for kk in ks],
                                     reinject=a.reinject, resample=a.resample,
                                     frames=a.frames, **kw)
-                    acc = o if acc is None else acc + o
+                    acc = acc + o.view(len(ks), *x.shape).sum(0)
                 preds["sample"] = acc / K
 
         if a.baseline != "none" and (a.frames > 1 or a.baseline == "linear"):

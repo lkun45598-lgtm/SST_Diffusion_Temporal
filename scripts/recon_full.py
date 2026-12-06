@@ -120,7 +120,7 @@ def main():
 
     dev = torch.device(a.device)
     ck, cfg, mu0, scale = load_ckpt(a.ckpt)
-    net, _ = build_model(img_resolution=int(ck.get("patch", a.tile)))
+    net, _ = build_model(img_resolution=int(ck.get("patch", a.tile)), **({"cond_channels": 4} if cfg.get("global_ctx") else {}))
     net.load_state_dict({**net.state_dict(), **(ck[a.weights] if a.weights in ck else ck["model"])},
                         strict=False)
     net = net.to(dev).eval()

@@ -74,7 +74,7 @@ def main():
     dev = torch.device(a.device)
     ck = torch.load(a.ckpt, map_location="cpu", weights_only=False)
     patch = int(ck.get("patch", 256))
-    net, _ = build_model(img_resolution=patch)
+    net, _ = build_model(img_resolution=patch, **({"cond_channels": 4} if ck.get("config", {}).get("global_ctx") else {}))
     net.load_state_dict({**net.state_dict(), **(ck[a.weights] if a.weights in ck else ck["model"])}, strict=False)
     net = net.to(dev).eval()
     norm = yaml.safe_load(open(os.path.join(ROOT, "configs/data/norm.yaml")))
@@ -144,17 +144,22 @@ def main():
     axes = np.atleast_2d(axes)
     heads = ["(a) Observation", "(b) Truth", f"(c) Posterior mean (K={K})",
              "(d) Linear interp", "(e) |Error| model", "(f) |Error| interp"]
-    im_sst = None
+    lins, errs = [], []                     # 先算全部插值/误差，误差色标全图统一才能共用 colorbar
+    for r in range(a.n):
+        eo = E[r, 0].cpu().numpy() > 0.5
+        vv = V[r, 0].cpu().numpy() > 0.5
+        lins.append(fill("linear", gt[r], vv, eo))          # 同一 patch / 同一掩码的非学习基线
+        errs.append((np.where(Ln[r], np.abs(rec_mean[r] - gt[r]), np.nan),
+                     np.where(Ln[r], np.abs(lins[r] - gt[r]), np.nan)))
+    allerr = np.concatenate([e[np.isfinite(e)] for pair in errs for e in pair] or [np.zeros(1)])
+    emax = max(0.05, float(np.percentile(allerr, 99)))
+    im_sst = im_err = None
     for r in range(a.n):
         ext = patch_extent(items[r]["yx"], patch)
         eo = E[r, 0].cpu().numpy() > 0.5
         vv = V[r, 0].cpu().numpy() > 0.5
         land = ~eo
-        lin = fill("linear", gt[r], vv, eo)              # 同一 patch / 同一掩码的非学习基线
-        err_m = np.where(Ln[r], np.abs(rec_mean[r] - gt[r]), np.nan)
-        err_l = np.where(Ln[r], np.abs(lin - gt[r]), np.nan)
-        emax = max(0.05, float(np.nanpercentile(np.concatenate(
-            [err_m[np.isfinite(err_m)], err_l[np.isfinite(err_l)]]), 99)))
+        lin, (err_m, err_l) = lins[r], errs[r]
         fields = [(compose(gt[r], eo, vv), sst_cmap(), vmin, vmax),
                   (compose(gt[r], eo), sst_cmap(), vmin, vmax),
                   (compose(rec_mean[r], eo), sst_cmap(), vmin, vmax),
@@ -169,8 +174,10 @@ def main():
             gray_base(ax, land, ext)
             im = draw(ax, field, land, cmap, v0, v1, ext)
             style_axes(ax, r == a.n - 1, c == 0, ext, lon_t, lat_t)
-            if cmap is sst_cmap():
+            if c == 1:                          # 按列取句柄（sst_cmap() 每次返回新副本，不能用 is 判断）
                 im_sst = im
+            elif c == 4:
+                im_err = im
             if r == 0:
                 title(ax, heads[c])
             if c == 2:
@@ -182,8 +189,10 @@ def main():
         annotate_panel(axes[r, 0], f"{items[r]['t'][:10]}", loc="upper left", fontsize=9)
 
     fig.subplots_adjust(right=0.90, wspace=0.18, hspace=0.22, left=0.06, top=0.92, bottom=0.06)
-    cax = fig.add_axes([0.915, 0.55, 0.014, 0.35])
-    fig.colorbar(im_sst, cax=cax, label="SST (°C)")
+    cax = fig.add_axes([0.915, 0.52, 0.014, 0.38])
+    fig.colorbar(im_sst, cax=cax).set_label("SST (°C)", fontweight="bold")
+    cax2 = fig.add_axes([0.915, 0.08, 0.014, 0.38])
+    fig.colorbar(im_err, cax=cax2, extend="max").set_label("|Error| (°C)", fontweight="bold")
     outdir = os.path.join(ROOT, "outputs", "reports", "figures")
     os.makedirs(outdir, exist_ok=True)
     out = os.path.join(outdir, f"recon_{a.tag}.png")

@@ -105,8 +105,15 @@ def heun_sample(net, cond, shape, steps=32, sigma_min=None, sigma_max=None, rho=
     dev = cond.device
     sigma_min = net.sigma_min if sigma_min is None else sigma_min
     sigma_max = net.sigma_max if sigma_max is None else sigma_max
-    g = torch.Generator(device=dev).manual_seed(seed)
-    x = torch.randn(shape, generator=g, device=dev) * sigma_max if init is None else init
+    # seed 可为列表：batch 维均分成 len(seed) 块，每块独立 generator（K 路并行采样与串行逐位一致）
+    gens = [torch.Generator(device=dev).manual_seed(int(s_))
+            for s_ in (seed if isinstance(seed, (list, tuple)) else [seed])]
+
+    def _randn(shp):
+        n = shp[0] // len(gens)
+        return torch.cat([torch.randn((n, *shp[1:]), generator=gg, device=dev) for gg in gens])
+
+    x = _randn(shape) * sigma_max if init is None else init
     step_i = torch.arange(steps, dtype=torch.float64)
     t_steps = (sigma_max ** (1 / rho) + step_i / (steps - 1) *
                (sigma_min ** (1 / rho) - sigma_max ** (1 / rho))) ** rho
@@ -117,7 +124,7 @@ def heun_sample(net, cond, shape, steps=32, sigma_min=None, sigma_max=None, rho=
         y_obs, V = cond[:, 0:1], cond[:, 1:2]
 
         def _reinj(z, sig):
-            return z * (1 - V) + (y_obs + sig * torch.randn(z.shape, generator=g, device=dev)) * V
+            return z * (1 - V) + (y_obs + sig * _randn(z.shape)) * V
 
         x = _reinj(x, t_steps[0])
 
@@ -134,8 +141,7 @@ def heun_sample(net, cond, shape, steps=32, sigma_min=None, sigma_max=None, rho=
             x_next = x_next.clamp(*x_clamp) if x_clamp else x_next
             x = _reinj(x_next, t_next) if reinject else x_next
             if u < resample - 1 and t_next > 0:          # G2：回跳到 σ_cur 再来一遍
-                x = x + (t_cur ** 2 - t_next ** 2).sqrt() * torch.randn(
-                    x.shape, generator=g, device=dev)
+                x = x + (t_cur ** 2 - t_next ** 2).sqrt() * _randn(x.shape)
                 if reinject:
                     x = _reinj(x, t_cur)
     return x
