@@ -22,6 +22,7 @@ import numpy as np
 import pywt
 import torch
 import yaml
+import scipy.ndimage as ndi
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -39,6 +40,15 @@ def _load_make_cond():
 
 VAL_SEED = 20261205          # 固定验证集种子，改了所有历史数字就不可比
 SIGMAS = [0.03, 0.1, 0.3, 1.0, 3.0, 10.0, 30.0]
+
+
+def _load_baselines():
+    """复用 scripts/baseline_interp.py 的 fill / fill_temporal，避免维护第二份基线实现。"""
+    sp = importlib.util.spec_from_file_location(
+        "proj_baseline", os.path.join(ROOT, "scripts", "baseline_interp.py"))
+    m = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(m)
+    return m.fill, m.fill_temporal
 
 
 # --------------------------------------------------------------------------- 指标
@@ -139,13 +149,23 @@ def main():
     ap.add_argument("--split", choices=["val", "test", "train", "all"], default="val",
                     help="验证集取哪一段（按时间 8:1:1）。默认 val；all = 不切分，"
                          "与 2026-12-06 之前的历史数字可比，但那些日期训练时见过")
+    ap.add_argument("--frames", type=int, default=1,
+                    help="多帧窗口评估（Stage 2）；指标只算中间帧 t=T//2")
+    ap.add_argument("--stage", default="",
+                    help="覆盖 checkpoint 里的数据源（跨域评估，如 MUR 模型在 LLC 上）")
+    ap.add_argument("--baseline", choices=["none", "temporal", "linear"], default="none",
+                    help="在同一批 patch/掩码上附带算非学习基线（T>1 才有意义），做配对比较")
+    ap.add_argument("--min-hole", type=int, default=0,
+                    help="只统计面积 >= N 像素的云洞连通域（大面积缺失）；0 = 全部")
+    ap.add_argument("--k", type=int, default=1,
+                    help="每个样本采 K 次取后验均值；K>1 才是确定性插值的公平对手")
     a = ap.parse_args()
 
     dev = torch.device(a.device)
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False)
     cfg = ck.get("config", {})
     patch = a.patch or int(cfg.get("patch", 256))
-    stage = cfg.get("stage", "mur")
+    stage = a.stage or cfg.get("stage", "mur")
 
     net, _ = build_model(img_resolution=patch)
     sd = ck[a.weights] if a.weights in ck else ck["model"]
@@ -156,20 +176,31 @@ def main():
           f"{sum(p.numel() for p in net.parameters())/1e6:.1f}M", flush=True)
 
     center = cfg.get("center", "global")             # 旧 ckpt 无此字段 = 全局中心
-    ds = SSTDataset(stage, patch=patch, frames=1, length=10 ** 6, seed=VAL_SEED, center=center,
-                    split=a.split)
-    print(f"归一化中心 {center}；数据划分 {a.split}"
+    ds = SSTDataset(stage, patch=patch, frames=a.frames, length=10 ** 6, seed=VAL_SEED,
+                    center=center, scale=scale, split=a.split,
+                    global_ctx=bool(cfg.get("global_ctx", False)),
+                    gctx_gy=int((cfg.get("gctx") or [96, 72])[0]),
+                    gctx_gx=int((cfg.get("gctx") or [96, 72])[1]))
+    print(f"归一化中心 {center}；数据划分 {a.split}；T={a.frames}"
           + (f"（{ds.split_range[0][:10]} → {ds.split_range[1][:10]}，{len(ds.starts)} 个起点）"
              if a.split != "all" else "（不切分，历史可比但训练时见过）"), flush=True)
     make_cond = _load_make_cond()
+    fill, fill_temporal = _load_baselines()
+    t0 = a.frames // 2                                # 多帧时只对中间帧算指标
     rows = []
 
     for i in range(a.n):
         batch = {k: (v[None] if torch.is_tensor(v) else v) for k, v in ds[i].items()}
         x, cond, L = (t.to(dev) for t in make_cond(batch))
-        mask_np = L[0, 0].cpu().numpy() > 0.5
+        mask_np = L[t0, 0].cpu().numpy() > 0.5
+        if a.min_hole > 0:                            # 只留大面积缺失（结构最难、插值最吃亏）
+            lab, nl = ndi.label(mask_np)
+            if nl:
+                sizes = np.bincount(lab.ravel())
+                keep = np.isin(lab, np.where(sizes >= a.min_hole)[0][1:])
+                mask_np = mask_np & keep
         mu = float(batch["mu"])                       # 逐样本中心（global 时即全局常数）
-        gt_c = x[0, 0].cpu().numpy() * scale + mu
+        gt_c = x[t0, 0].cpu().numpy() * scale + mu
 
         preds = {}
         if a.mode == "denoise":
@@ -178,17 +209,38 @@ def main():
             for s in SIGMAS:                       # 同一个噪声方向，只改幅度 → 可分层对比
                 sig = torch.full((x.shape[0],), s, device=dev)
                 with torch.no_grad():
-                    preds[s] = net(x + s * noise, sig, cond, frames=1)
+                    preds[s] = net(x + s * noise, sig, cond, frames=a.frames)
         else:
             with torch.no_grad():
                 kw = {}
                 if a.sigma_max: kw["sigma_max"] = a.sigma_max
                 if a.sigma_min: kw["sigma_min"] = a.sigma_min
-                preds["sample"] = heun_sample(net, cond, x.shape, steps=a.steps, seed=1000 + i,
-                                              reinject=a.reinject, resample=a.resample, **kw)
+                K = max(1, a.k)
+                acc = None
+                for kk in range(K):
+                    o = heun_sample(net, cond, x.shape, steps=a.steps,
+                                    seed=1000 + i * 97 + kk,
+                                    reinject=a.reinject, resample=a.resample,
+                                    frames=a.frames, **kw)
+                    acc = o if acc is None else acc + o
+                preds["sample"] = acc / K
+
+        if a.baseline != "none" and (a.frames > 1 or a.baseline == "linear"):
+            # 配对基线：完全相同的 patch / 掩码 / 中心值，只是不用网络
+            yT = x[:, 0].cpu().numpy() * scale + mu
+            VT = cond[:, 1].cpu().numpy() > 0.5
+            ET = cond[:, 2].cpu().numpy() > 0.5
+            yT = np.where(VT, yT, 0.0)                  # 显式屏蔽，杜绝真值泄漏
+            if a.baseline == "temporal":
+                pb = fill_temporal(yT, VT, t0, ET[t0], base="linear")
+            else:
+                pb = fill("linear", yT[t0], VT[t0], ET[t0])
+            preds[f"baseline_{a.baseline}"] = np.repeat(
+                ((pb - mu) / scale)[None, None], a.frames, axis=0)   # 存归一化单位，与网络输出一致
 
         for key, p in preds.items():
-            pc = p[0, 0].cpu().numpy() * scale + mu
+            pv = p[t0, 0]
+            pc = (pv.cpu().numpy() if torch.is_tensor(pv) else np.asarray(pv)) * scale + mu
             m = calculate_metrics(pc, gt_c, mask_np)
             fq = dict(band_energy(pc, mask_np))
             fq.update(wavelet_bands(pc, mask_np))
@@ -216,13 +268,17 @@ def main():
                       f"{f('mag_rel_err'):.3f} | {f('ang_err_deg'):.2f} | "
                       f"{f('hi'):.3f} | {f('HH'):.4f} |")
     else:
-        sel = rows
-        f = lambda k: float(np.nanmean([r[k] for r in sel]))
         md += ["## 端到端采样", "",
-               f"- RMSE {f('rmse'):.3f} °C，MAE {f('mae'):.3f} °C，VRMSE {f('vrmse'):.3f}",
-               f"- 梯度相对误差 {f('mag_rel_err'):.3f}，方向误差 {f('ang_err_deg'):.2f}°",
-               f"- 高频占比 预测 {f('hi'):.3f} / 真值 {f('gt_hi'):.3f}",
-               f"- HH 子带 预测 {f('HH'):.4f} / 真值 {f('gt_HH'):.4f}"]
+               "| 方法 | 像素数 | RMSE | MAE | VRMSE | 梯度相对误差 | 方向误差(°) | 高频占比 | 真值高频 | HH 子带 |",
+               "|---|---|---|---|---|---|---|---|---|---|"]
+        keys = sorted({r["key"] for r in rows}, key=lambda k: (str(k) != "sample", str(k)))
+        for k in keys:
+            sel = [r for r in rows if r["key"] == k]
+            f = lambda n: float(np.nanmean([r[n] for r in sel]))
+            name = "模型" if k == "sample" else f"基线 {k}"
+            md.append(f"| {name} | {f('num_pixels'):.0f} | {f('rmse'):.3f} | {f('mae'):.3f} | "
+                      f"{f('vrmse'):.3f} | {f('mag_rel_err'):.3f} | {f('ang_err_deg'):.2f} | "
+                      f"{f('hi'):.3f} | {f('gt_hi'):.3f} | {f('HH'):.4f} |")
     path = os.path.join(outdir, f"{tag}.md")
     open(path, "w").write("\n".join(md) + "\n")
     print("\n".join(md))

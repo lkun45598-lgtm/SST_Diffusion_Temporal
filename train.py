@@ -62,12 +62,19 @@ class EMA:
 
 
 def make_cond(b):
-    """Dataset batch → (x, cond, L)，T 折进 batch 维（第一版 T=1）。"""
+    """Dataset batch → (x, cond, L)，T 折进 batch 维（第一版 T=1）。
+
+    cond 通道：x·V（观测值）、V（观测掩码）、E（海域），global_ctx 时再加 G（整场粗尺度场）。
+    """
     x = b["x"].flatten(0, 1) if b["x"].dim() == 5 else b["x"]
     V = b["V"].flatten(0, 1) if b["V"].dim() == 5 else b["V"]
     E = b["E"].flatten(0, 1) if b["E"].dim() == 5 else b["E"]
     L = b["L"].flatten(0, 1) if b["L"].dim() == 5 else b["L"]
-    return x, torch.cat([x * V, V, E], dim=1), L
+    parts = [x * V, V, E]
+    if "G" in b:
+        G = b["G"].flatten(0, 1) if b["G"].dim() == 5 else b["G"]
+        parts.append(G)
+    return x, torch.cat(parts, dim=1), L
 
 
 def init_dist(a):
@@ -117,6 +124,10 @@ def main():
     ap.add_argument("--log-every", type=int, default=20)
     ap.add_argument("--ratio-min", type=float, default=0.1)
     ap.add_argument("--ratio-max", type=float, default=0.8)
+    ap.add_argument("--global-ctx", action="store_true",
+                    help="加第 4 个条件通道：整场（只在可见像素上算的）粗尺度场")
+    ap.add_argument("--gctx-gy", type=int, default=96)
+    ap.add_argument("--gctx-gx", type=int, default=72)
     ap.add_argument("--center", choices=["global", "visible"], default="visible",
                     help="归一化中心：visible=本样本观测均值（2026-12-05 诊断：global 时云洞偏差与 patch 偏离全局 mu 相关 -0.74）")
     ap.add_argument("--norm-scale", type=float, default=0.0,
@@ -151,7 +162,8 @@ def main():
     torch.manual_seed(42 + rank)
     np.random.seed(42 + rank)
 
-    net, mcfg = build_model(a.model_config, img_resolution=a.patch)
+    net, mcfg = build_model(a.model_config, img_resolution=a.patch,
+                            **({"cond_channels": 4} if a.global_ctx else {}))
     lr = a.lr if a.lr is not None else float(mcfg.get("lr", 1e-4))
     # 之前 baseline.yaml 的 P_mean/P_std 没传进 edm_loss（用的是函数默认值，数值恰好相同）
     p_mean = a.p_mean if a.p_mean is not None else float(mcfg.get("P_mean", -1.2))
@@ -194,13 +206,15 @@ def main():
                temporal=a.temporal, temporal_levels=a.temporal_levels, joint_ratio=a.joint_ratio,
                freeze_spatial_steps=a.freeze_spatial_steps, init_from=a.init_from,
                center=a.center, norm_scale=a.norm_scale or None,
-               ema_halflife_kimg=a.ema_halflife, P_mean=p_mean, P_std=p_std, split=a.split)
+               ema_halflife_kimg=a.ema_halflife, P_mean=p_mean, P_std=p_std, split=a.split,
+               global_ctx=a.global_ctx, gctx=[a.gctx_gy, a.gctx_gx])
     if rank == 0:
         yaml.safe_dump(cfg, open(os.path.join(out, "config.yaml"), "w"), allow_unicode=True)
 
     ds = SSTDataset(a.stage, patch=a.patch, frames=a.frames, length=10 ** 6,
                     ratio=(a.ratio_min, a.ratio_max), seed=rank, center=a.center,
-                    scale=a.norm_scale or None, split=a.split)
+                    scale=a.norm_scale or None, split=a.split, global_ctx=a.global_ctx,
+                    gctx_gy=a.gctx_gy, gctx_gx=a.gctx_gx)
     if rank == 0 and a.split != "all":
         print(f"数据划分 {a.split}：{ds.split_range[0][:10]} → {ds.split_range[1][:10]}，"
               f"{len(ds.starts)} 个起点", flush=True)
@@ -212,7 +226,8 @@ def main():
     if a.temporal and a.frames > 1 and a.joint_ratio > 0:
         ds1 = SSTDataset(a.stage, patch=a.patch, frames=1, length=10 ** 6,
                          ratio=(a.ratio_min, a.ratio_max), seed=12345 + rank, center=a.center,
-                         scale=a.norm_scale or None, split=a.split)
+                         scale=a.norm_scale or None, split=a.split, global_ctx=a.global_ctx,
+                         gctx_gy=a.gctx_gy, gctx_gx=a.gctx_gx)
         img_loader = torch.utils.data.DataLoader(ds1, batch_size=a.batch * a.frames, shuffle=False,
                                                  num_workers=max(a.workers // 2, 0), drop_last=True,
                                                  persistent_workers=a.workers > 1)
@@ -256,15 +271,19 @@ def main():
         return net.no_sync() if ddp else contextlib.nullcontext()
 
     while step < a.steps:
+        frozen = a.temporal and a.freeze_spatial_steps > 0 and step < a.freeze_spatial_steps
         if a.temporal and a.freeze_spatial_steps > 0:
-            set_freeze(step < a.freeze_spatial_steps)          # 先只训 adapter，再整体放开
+            set_freeze(frozen)                                 # 先只训 adapter，再整体放开
         opt.zero_grad(set_to_none=True)
         # 图像-视频联合微调：以 joint_ratio 的概率再加一个单帧 batch，frames=1 时 adapter 恒等，
         # 这一项只更新空间骨干，用来防止时序微调把 Stage 1 学到的单帧空间先验冲掉。
         # 放在累积循环之前并包进 no_sync：该 backward 里 adapter 参数无梯度，若由它触发
         # DDP all-reduce 会报 unused parameters；由主循环最后一次 backward 统一同步。
         # rng 固定 seed、每步恰好消耗一次，所以各 rank 判定一致，不会死锁。
-        if img_it is not None and rng.random() < a.joint_ratio:
+        # 冻结阶段必须跳过联合单帧 batch：frames=1 时 adapter 恒等，梯度不经过任何
+        # 可训练参数，loss 无 grad_fn 会直接报错。随机数照耗一次，保证 rng 序列不受影响。
+        use_img = img_it is not None and rng.random() < a.joint_ratio
+        if use_img and not frozen:
             try:
                 b1 = next(img_it)
             except StopIteration:

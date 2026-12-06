@@ -91,7 +91,7 @@ def edm_loss(net, x, cond, region, P_mean=-1.2, P_std=1.2, sigma_data=None, fram
 
 @torch.no_grad()
 def heun_sample(net, cond, shape, steps=32, sigma_min=None, sigma_max=None, rho=7.0,
-                seed=0, init=None, x_clamp=None, reinject=False, resample=1):
+                seed=0, init=None, x_clamp=None, reinject=False, resample=1, frames=1):
     """Heun 采样（EDM generate.py 的确定性版本，公式未改），条件每步复用。
 
     两个可选开关，默认全关，此时与 EDM 原版逐位一致：
@@ -124,11 +124,11 @@ def heun_sample(net, cond, shape, steps=32, sigma_min=None, sigma_max=None, rho=
     for i in range(len(t_steps) - 1):
         t_cur, t_next = t_steps[i], t_steps[i + 1]
         for u in range(resample):
-            denoised = net(x, t_cur.expand(shape[0]), cond)
+            denoised = net(x, t_cur.expand(shape[0]), cond, frames=frames)
             d_cur = (x - denoised) / t_cur
             x_next = x + (t_next - t_cur) * d_cur
             if t_next > 0:
-                denoised = net(x_next, t_next.expand(shape[0]), cond)
+                denoised = net(x_next, t_next.expand(shape[0]), cond, frames=frames)
                 d_prime = (x_next - denoised) / t_next
                 x_next = x + (t_next - t_cur) * 0.5 * (d_cur + d_prime)
             x_next = x_next.clamp(*x_clamp) if x_clamp else x_next

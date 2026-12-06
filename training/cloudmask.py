@@ -30,6 +30,18 @@ class RealCloudBank:
         self.pool = np.where(self.ok)[0]
         assert len(self.pool) > 0, "JAXA 缓存里没有已完成的帧"
 
+    def cons_pool(self, T):
+        """能起 T 个连续小时（且都已构建）的起点；按 T 缓存。"""
+        if not hasattr(self, "_cons"):
+            self._cons = {}
+        if T not in self._cons:
+            ok, hr = self.ok, np.diff(self.t) == HOUR
+            c = [i for i in self.pool
+                 if i + T <= self.N and ok[i:i + T].all() and hr[i:i + T - 1].all()]
+            assert c, f"JAXA 缓存里没有 {T} 连续小时的窗口"
+            self._cons[T] = np.array(c)
+        return self._cons[T]
+
     def missing(self, i, sl):
         x = np.asarray(self.sst[i][sl])
         q = np.asarray(self.ql[i][sl])
@@ -42,24 +54,26 @@ class RealCloudBank:
         idxs = list(range(i, i + T)) if cons else [i] * T
         return np.stack([self.missing(j, sl) & region for j in idxs])
 
-    def sample(self, sl, region, T, rng, ratio=(0.1, 0.8), tries=300):
+    def sample(self, sl, region, T, rng, ratio=(0.1, 0.8), tries=300, return_index=False):
         """返回 (T,P,P) bool 云洞掩码：真实 JAXA 缺失掩码一比一搬过来，不改形状。
 
         只做"换帧重抽"：缺失率（相对 region）不在 ratio 区间就丢弃，抽下一帧。
         多帧窗口用连续小时的真实掩码；缺失率以窗口第 0 帧为准。
+        return_index=True 时额外返回所用 JAXA 帧号（全局场需要同一帧的整帧掩码）。
         """
         n_reg = max(int(region.sum()), 1)
-        best, best_gap = None, 9.0
+        pool = self.pool if T == 1 else self.cons_pool(T)  # T>1 只取连续小时起点，杜绝"静止云"复制
+        best, best_gap, best_i = None, 9.0, int(pool[0])
         for _ in range(tries):
-            i = int(self.pool[rng.integers(len(self.pool))])
+            i = int(pool[rng.integers(len(pool))])
             m = self.raw(i, sl, region, T)
             r = float(m[0].sum()) / n_reg
             if ratio[0] <= r <= ratio[1]:
-                return m
+                return (m, i) if return_index else m
             gap = min(abs(r - ratio[0]), abs(r - ratio[1]))
             if gap < best_gap:
-                best, best_gap = m, gap
-        return best                                    # 兜底：最接近区间的一帧，仍是原样真实掩码
+                best, best_gap, best_i = m, gap, i
+        return (best, best_i) if return_index else best    # 兜底：最接近区间的一帧，仍是原样真实掩码
 
 
 _BANK = None

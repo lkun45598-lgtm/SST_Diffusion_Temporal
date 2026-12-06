@@ -17,6 +17,7 @@ import json, os
 import numpy as np
 import torch
 import yaml
+from scipy.ndimage import gaussian_filter, map_coordinates
 
 from . import grids
 from .cloudmask import get_bank
@@ -24,6 +25,48 @@ from .cloudmask import get_bank
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STEP = {"mur": np.timedelta64(1, "D"), "llc": np.timedelta64(1, "h"), "jaxa": np.timedelta64(1, "h")}
 MIN_OCEAN, MIN_OBS = 0.3, 0.3        # patch 内海域 / 有效观测占比下限
+MIN_VIS = 0.01                       # 高缺失下 patch 内可见像素下限（相对海域）；低于它无法中心化
+MIN_VIS_PX = 64                      # 同时要求绝对像素数，避免小海域块被误判
+
+
+def _block_sum(a, ys, xs):
+    """按 ys/xs 给出的切点做二维分块求和（np.add.reduceat，避免 Python 循环）。"""
+    return np.add.reduceat(np.add.reduceat(a, ys[:-1], axis=0), xs[:-1], axis=1)
+
+
+def coarse_grid(x, V, mu0, gy=96, gx=72):
+    """整场 → (gy,gx) 粗尺度场（°C）。只用可见像素 V，绝不碰云下真值。
+
+    每格先取可见像素均值；整格无观测的格用多尺度归一化卷积外推，最后仍缺的用全局 mu0。
+    """
+    H, W = x.shape
+    ys = np.linspace(0, H, gy + 1).astype(int)
+    xs = np.linspace(0, W, gx + 1).astype(int)
+    num = _block_sum(np.where(V, x, 0.0).astype("f8"), ys, xs)
+    den = _block_sum(V.astype("f8"), ys, xs)
+    c = np.where(den > 0.5, num / np.maximum(den, 1e-9), np.nan)
+    for sg in (1, 2, 4, 8, 16, 32):             # 由细到粗补空格子
+        m = np.isfinite(c)
+        if m.all():
+            break
+        n2 = gaussian_filter(np.where(m, c, 0.0), sg)
+        d2 = gaussian_filter(m.astype("f8"), sg)
+        # 只接受本尺度下确有邻近观测支撑的格子；d2≈0 时 n2/d2 会退化成 0 °C，
+        # 必须留给更大尺度，否则陆地深处会被填成 0 并在海岸处被双线性混进 patch。
+        ok = ~m & (d2 > 1e-3)
+        c = np.where(ok, n2 / np.maximum(d2, 1e-9), c)
+    return np.where(np.isfinite(c), c, mu0)
+
+
+def crop_coarse(c, y0, x0, P, shape, mu0, scale):
+    """把粗尺度场双线性取样到 patch 区域，并按全局 mu 归一化（保留绝对量级）。"""
+    H, W = shape
+    gy, gx = c.shape
+    yy = (np.arange(y0, y0 + P) + 0.5) / H * gy - 0.5
+    xx = (np.arange(x0, x0 + P) + 0.5) / W * gx - 0.5
+    gyi, gxi = np.meshgrid(yy, xx, indexing="ij")
+    g = map_coordinates(c, np.stack([gyi, gxi]), order=1, mode="nearest")
+    return ((g - mu0) / scale).astype("f4")
 SPLIT_FRAC = (0.8, 0.1, 0.1)         # train / val / test（用户 2026-12-06 指定 8:1:1）
 SPLIT_IDS = {"train": 0, "val": 1, "test": 2}
 # 划分方式（用户 2026-12-06 指定）：
@@ -76,7 +119,8 @@ def load_norm(path=None):
 
 class SSTDataset(torch.utils.data.Dataset):
     def __init__(self, source, patch=256, frames=1, length=10000, ratio=(0.1, 0.8), seed=0,
-                 center="global", scale=None, split="all"):
+                 center="global", scale=None, split="all", global_ctx=False,
+                 gctx_gy=96, gctx_gx=72):
         """center="global"：x_norm=(x-mu_全局)/scale（2026-12-05 之前的做法）；
         center="visible"：mu 换成本样本 V 内（整窗口所有帧）观测的均值；只用观测像素，不泄漏云洞真值。
         scale=None 用 norm.yaml 的全局 std；center="visible" 时应传入 patch 内 std 的 RMS，
@@ -87,6 +131,7 @@ class SSTDataset(torch.utils.data.Dataset):
         assert center in ("global", "visible")
         assert split in ("all", "train", "val", "test")
         self.center, self.split = center, split
+        self.global_ctx, self.gctx_gy, self.gctx_gx = global_ctx, gctx_gy, gctx_gx
         self.source, self.patch, self.T, self.length = source, patch, frames, length
         self.ratio, self.seed = ratio, seed
         self.mu, self.scale_global = load_norm()
@@ -149,23 +194,47 @@ class SSTDataset(torch.utils.data.Dataset):
         eo = self.ocean[sl]
         # 云洞形状取自真实 JAXA 缺失掩码；多帧窗口用连续小时的掩码，保留真实云移运动
         region = ms.all(0) if self.source != "jaxa" else ms.any(0)
-        C = get_bank().sample(sl, region, T, rng, ratio=self.ratio)
-        if self.source == "jaxa":
-            S = C & ms                                         # 只从真实观测里抽
-            V = ms & ~S
-            L = S
-            assert (L <= ms).all(), "泄漏：计损位置落在真实缺测上"
-            E = np.broadcast_to(eo, ms.shape).copy()
-        else:
-            E = ms.copy()                                      # 模式场：整场可信
-            V = E & ~C
-            L = E & C
-        mu = float(xs[V].mean()) if self.center == "visible" else self.mu
-        assert np.isfinite(mu), "V 为空，无法逐样本中心化"
+        need = max(MIN_VIS_PX, MIN_VIS * eo.sum())
+        for _ in range(20):                        # 高缺失率下重抽，避免整块零观测的退化样本
+            C, j = get_bank().sample(sl, region, T, rng, ratio=self.ratio, return_index=True)
+            if self.source == "jaxa":
+                S = C & ms                         # 只从真实观测里抽
+                V = ms & ~S
+                L = S
+                E = np.broadcast_to(eo, ms.shape).copy()
+            else:
+                E = ms.copy()                      # 模式场：整场可信
+                V = E & ~C
+                L = E & C
+            if V.sum() >= need:
+                break
+        assert self.source != "jaxa" or (L <= ms).all(), "泄漏：计损位置落在真实缺测上"
+        mu = float(xs[V].mean()) if (self.center == "visible" and V.any()) else self.mu
+        assert np.isfinite(mu), "V 为空且 center 不是 global"
         xn = np.where(ms, (xs - mu) / self.scale, 0.0).astype("f4")
         Vf, Ef, Lf = (a.astype("f4")[:, None] for a in (V, E, L))
         x = torch.from_numpy(xn)[:, None]
-        return dict(x=x, y=x * torch.from_numpy(Vf), V=torch.from_numpy(Vf),
-                    E=torch.from_numpy(Ef), L=torch.from_numpy(Lf),
-                    mu=torch.tensor(mu, dtype=torch.float32),
-                    t=str(self.t[s]), yx=(y0, x0))
+        out = dict(x=x, y=x * torch.from_numpy(Vf), V=torch.from_numpy(Vf),
+                   E=torch.from_numpy(Ef), L=torch.from_numpy(Lf),
+                   mu=torch.tensor(mu, dtype=torch.float32),
+                   t=str(self.t[s]), yx=(y0, x0))
+        if self.global_ctx:
+            g = self._coarse(s, j, sl)                       # (P,P)，只用可见像素
+            out["G"] = torch.from_numpy(np.repeat(g[None, None], T, axis=0))   # (T,1,P,P)
+        return out
+
+    def _coarse(self, s, j, sl):
+        """整场粗尺度场（只用可见像素），取样到 patch 并按**全局** mu 归一化。
+
+        用全局 mu 而不是 patch 可见均值，是为了把这个通道做成"绝对量级"的参考：
+        center=visible 已经把主通道的绝对温度减掉了，模型否则不知道这块是 18 还是 28 °C。
+        """
+        full = (slice(None), slice(None))
+        x = np.asarray(self.sst[s], dtype="f8")
+        vis = np.isfinite(x) & self.ocean
+        if self.ql is not None:
+            vis &= np.asarray(self.ql[s]) >= 4
+        M = get_bank().missing(j, full) & vis
+        c = coarse_grid(x, vis & ~M, self.mu, self.gctx_gy, self.gctx_gx)
+        return crop_coarse(c, sl[0].start, sl[1].start, self.patch, grids.SHAPE,
+                           self.mu, self.scale)

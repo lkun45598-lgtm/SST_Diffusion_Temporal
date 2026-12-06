@@ -50,28 +50,60 @@ def fill(method, y, V, E):
     raise ValueError(method)
 
 
+def fill_temporal(yT, VT, t, E, base="nearest", sig_t=1.0):
+    """多帧基线：目标帧 t 的云洞，用同一像素在其它帧的观测补。
+
+    yT/VT 为 (T,P,P) 的 °C 场与可见掩码；只用观测，不碰真值。
+    base 决定"整窗都看不见"的像素怎么兜底（nearest/linear）。
+    时间权重按帧距离高斯衰减，越近的帧越可信。
+    """
+    T = yT.shape[0]
+    w = np.exp(-0.5 * ((np.arange(T) - t) / sig_t) ** 2)
+    wn = (VT.astype(np.float64) * w[:, None, None])
+    num = (np.where(VT, yT, 0.0) * wn).sum(0)
+    den = wn.sum(0)
+    out = fill(base, yT[t], VT[t], E)                 # 兜底先铺满
+    ok = den > 1e-8                                   # 至少有一帧看见
+    filled = np.where(ok, num / np.maximum(den, 1e-8), out)
+    # 完全没观测的像素仍用兜底值
+    return np.where(ok, filled, out)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--stage", default="mur", choices=["mur", "llc"])
     ap.add_argument("--n", type=int, default=8)
     ap.add_argument("--patch", type=int, default=256)
+    ap.add_argument("--frames", type=int, default=1, help=">1 时加时间基线，指标只算中间帧")
+    ap.add_argument("--sig-t", type=float, default=1.0)
     a = ap.parse_args()
 
-    ds = SSTDataset(a.stage, patch=a.patch, frames=1, length=10 ** 6, seed=VAL_SEED)
+    ds = SSTDataset(a.stage, patch=a.patch, frames=a.frames, length=10 ** 6, seed=VAL_SEED)
     mu, scale = ds.mu, ds.scale
     methods = ["mean", "nearest", "linear", "gauss"]
+    if a.frames > 1:
+        methods += ["temporal", "temporal+linear"]
+    t0 = a.frames // 2
     err = {m: [] for m in methods}           # 每样本 (rmse, mae, bias)
     for i in range(a.n):
         b = ds[i]
-        gt = b["x"][0, 0].numpy() * scale + mu
-        V, E, L = (b[k][0, 0].numpy() > 0.5 for k in ("V", "E", "L"))
+        gtT = b["x"][:, 0].numpy() * scale + mu
+        VT, ET, LT = (b[k][:, 0].numpy() > 0.5 for k in ("V", "E", "L"))
+        gt, V, E, L = gtT[t0], VT[t0], ET[t0], LT[t0]
         for m in methods:
-            d = fill(m, gt, V, E)[L] - gt[L]
+            if m == "temporal":
+                p = fill_temporal(gtT, VT, t0, E, base="nearest", sig_t=a.sig_t)
+            elif m == "temporal+linear":
+                p = fill_temporal(gtT, VT, t0, E, base="linear", sig_t=a.sig_t)
+            else:
+                p = fill(m, gt, V, E)
+            d = p[L] - gt[L]
             err[m].append((np.sqrt(np.mean(d ** 2)), np.mean(np.abs(d)), np.mean(d)))
         print(f"样本 {i}: 云洞 {L.sum()} px（占海域 {L.sum()/E.sum():.0%}）  " +
               "  ".join(f"{m} {err[m][-1][0]:.3f}" for m in methods), flush=True)
 
-    print(f"\n## 插值基线 / {a.stage} / n={a.n}（seed {VAL_SEED}，L 区，°C，样本平均）\n")
+    print(f"\n## 插值基线 / {a.stage} / n={a.n} / T={a.frames}"
+          f"（seed {VAL_SEED}，L 区，°C，样本平均）\n")
     print("| 方法 | RMSE | MAE | 平均偏差 |\n|---|---|---|---|")
     for m in methods:
         r = np.array(err[m]).mean(0)

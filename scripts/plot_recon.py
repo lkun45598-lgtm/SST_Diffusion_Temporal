@@ -20,6 +20,7 @@ import yaml
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
 from training import grids
 from training.plotstyle import (apply_paper_style, sst_cmap, err_cmap, compose, draw,
                                 gray_base, style_axes, title, annotate_panel,
@@ -35,6 +36,15 @@ def _load_make_cond():
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
     return m.make_cond
+
+
+def _load_fill():
+    """复用 baseline_interp.fill（linear = Delaunay 线性插值），避免第二份实现。"""
+    spec = importlib.util.spec_from_file_location(
+        "bl", os.path.join(ROOT, "scripts", "baseline_interp.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m.fill
 
 
 def patch_extent(yx, P):
@@ -73,7 +83,10 @@ def main():
     make_cond = _load_make_cond()
 
     ds = SSTDataset(cfg.get("stage", ck.get("stage", "mur")), patch=patch, frames=1, length=10 ** 6,
-                    seed=VAL_SEED, center=cfg.get("center", "global"), split=a.split)
+                    seed=VAL_SEED, center=cfg.get("center", "global"), scale=scale, split=a.split,
+                    global_ctx=bool(cfg.get("global_ctx", False)),
+                    gctx_gy=int((cfg.get("gctx") or [96, 72])[0]),
+                    gctx_gx=int((cfg.get("gctx") or [96, 72])[1]))
     items = [{k: (v[None] if torch.is_tensor(v) else v) for k, v in ds[i].items()}
              for i in range(a.n)]
 
@@ -93,11 +106,23 @@ def main():
         cond_k = cond.repeat(K, 1, 1, 1)
     else:
         cond_k = cond
-    with torch.no_grad():
-        rec = heun_sample(net, cond_k, (a.n * K,) + tuple(x.shape[1:]), steps=a.steps, init=init,
-                          sigma_max=smax, reinject=a.reinject, resample=a.resample)
+    import infer_cache
+    key = infer_cache.make_key(ckpt=a.ckpt, step=ck.get("step"), weights=a.weights,
+                               split=a.split, stage=cfg.get("stage"), n=a.n, K=K,
+                               steps=a.steps, reinject=bool(a.reinject),
+                               resample=a.resample, smax=float(smax), patch=patch)
+    raw = infer_cache.load("recon", key)
+    if raw is not None:
+        print(f"命中推理缓存 {key}", flush=True)
+    else:
+        with torch.no_grad():
+            rec = heun_sample(net, cond_k, (a.n * K,) + tuple(x.shape[1:]), steps=a.steps,
+                              init=init, sigma_max=smax, reinject=a.reinject,
+                              resample=a.resample)
+        raw = rec.view(K, a.n, 1, *rec.shape[2:]).cpu().numpy()
+        print(f"写出推理缓存 {infer_cache.save('recon', key, raw)}", flush=True)
     mu = np.array([float(b["mu"]) for b in items])[:, None, None]   # 逐样本中心 (n,1,1)
-    recs = rec.view(K, a.n, 1, *rec.shape[2:]).cpu().numpy()[:, :, 0] * scale + mu   # (K,n,H,W)
+    recs = raw[:, :, 0] * scale + mu   # (K,n,H,W)
 
     gt = x[:, 0].cpu().numpy() * scale + mu
     rec_one, rec_mean = recs[0], recs.mean(0)
@@ -108,29 +133,34 @@ def main():
         m = Ln[r]
         return float(np.sqrt(((pred[r] - gt[r])[m] ** 2).mean())) if m.any() else np.nan
 
+    def _rmse2(pred2d, r):                    # 已经是 2D 的场（插值基线），不要再按样本索引
+        m = Ln[r]
+        return float(np.sqrt(((pred2d - gt[r])[m] ** 2).mean())) if m.any() else np.nan
+
     apply_paper_style()
-    ncol = 5 if K > 1 else 4
+    fill = _load_fill()
+    ncol = 6
     fig, axes = plt.subplots(a.n, ncol, figsize=(3.25 * ncol + 1.0, 3.0 * a.n + 0.4))
     axes = np.atleast_2d(axes)
-    heads = ["(a) Observation", "(b) Truth", "(c) Single sample"]
-    if K > 1:
-        heads.append(f"(d) Posterior mean (K={K})")
-    heads.append(f"({chr(ord('a') + len(heads))}) |Error| (gap)")
+    heads = ["(a) Observation", "(b) Truth", f"(c) Posterior mean (K={K})",
+             "(d) Linear interp", "(e) |Error| model", "(f) |Error| interp"]
     im_sst = None
     for r in range(a.n):
         ext = patch_extent(items[r]["yx"], patch)
         eo = E[r, 0].cpu().numpy() > 0.5
         vv = V[r, 0].cpu().numpy() > 0.5
         land = ~eo
-        emax = max(0.05, float(np.nanpercentile(
-            np.abs(np.where(Ln, rec_mean - gt, np.nan)), 99)))
-        err = np.where(Ln[r], np.abs(rec_mean[r] - gt[r]), np.nan)
+        lin = fill("linear", gt[r], vv, eo)              # 同一 patch / 同一掩码的非学习基线
+        err_m = np.where(Ln[r], np.abs(rec_mean[r] - gt[r]), np.nan)
+        err_l = np.where(Ln[r], np.abs(lin - gt[r]), np.nan)
+        emax = max(0.05, float(np.nanpercentile(np.concatenate(
+            [err_m[np.isfinite(err_m)], err_l[np.isfinite(err_l)]]), 99)))
         fields = [(compose(gt[r], eo, vv), sst_cmap(), vmin, vmax),
                   (compose(gt[r], eo), sst_cmap(), vmin, vmax),
-                  (compose(rec_one[r], eo), sst_cmap(), vmin, vmax)]
-        if K > 1:
-            fields.append((compose(rec_mean[r], eo), sst_cmap(), vmin, vmax))
-        fields.append((compose(err, eo), err_cmap(), 0.0, emax))
+                  (compose(rec_mean[r], eo), sst_cmap(), vmin, vmax),
+                  (compose(lin, eo), sst_cmap(), vmin, vmax),
+                  (compose(err_m, eo), err_cmap(), 0.0, emax),
+                  (compose(err_l, eo), err_cmap(), 0.0, emax)]
 
         lon_t = np.linspace(ext[0], ext[1], 4)
         lat_t = np.linspace(ext[2], ext[3], 4)
@@ -143,11 +173,12 @@ def main():
                 im_sst = im
             if r == 0:
                 title(ax, heads[c])
-            if c == len(fields) - 1:
-                txt = [f"RMSE {_rmse(rec_one, r):.2f} °C"]
-                if K > 1:
-                    txt.append(f"mean {_rmse(rec_mean, r):.2f} °C")
-                annotate_metric(ax, txt, loc="lower right", fontsize=8)
+            if c == 2:
+                annotate_metric(ax, [f"RMSE {_rmse(rec_mean, r):.2f} °C"],
+                                loc="lower right", fontsize=8)
+            elif c == 3:
+                annotate_metric(ax, [f"RMSE {_rmse2(lin, r):.2f} °C"],
+                                loc="lower right", fontsize=8)
         annotate_panel(axes[r, 0], f"{items[r]['t'][:10]}", loc="upper left", fontsize=9)
 
     fig.subplots_adjust(right=0.90, wspace=0.18, hspace=0.22, left=0.06, top=0.92, bottom=0.06)

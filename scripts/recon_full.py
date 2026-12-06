@@ -113,6 +113,9 @@ def main():
     ap.add_argument("--weights", choices=["model", "ema"], default="model")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--tag", default="full")
+    ap.add_argument("--from-npy", default="",
+                    help="直接读已保存的 full_*_recon.npy，跳过推理（日期/云掩码由 --date/seed 确定性复现）")
+    ap.add_argument("--no-interp", action="store_true", help="不画整场线性插值对比")
     a = ap.parse_args()
 
     dev = torch.device(a.device)
@@ -133,6 +136,12 @@ def main():
     C, jf, cf = full_cloud_mask(E, tuple(a.cloud_frac))
     V = E & ~C
     L = E & C
+    coarse_full = None
+    if cfg.get("global_ctx"):
+        from training.dataset import coarse_grid, crop_coarse
+        gy, gx = (cfg.get("gctx") or [96, 72])
+        coarse_full = coarse_grid(x_full.astype("f8"), V, mu0, int(gy), int(gx))
+        print(f"全局粗尺度场 {int(gy)}×{int(gx)} 已计算（只用可见像素）")
     print(f"MUR 帧 {i} {json.dumps(json.load(open(os.path.join(d,'index.json')))[i]['time'])}"
           f"；JAXA 云掩码帧 {jf}，覆盖海域 {cf:.0%}")
 
@@ -148,97 +157,134 @@ def main():
     else:
         smooth = None
     ys, xs = tile_positions(H, a.tile, a.stride), tile_positions(W, a.tile, a.stride)
+    K = max(1, a.nsamples)
     print(f"整场 {H}×{W}，分块 {len(ys)}×{len(xs)}={len(ys)*len(xs)}，每块 {a.tile}，stride {a.stride}")
 
-    acc = np.zeros((H, W), "f8")          # 加权和
-    wacc = np.zeros((H, W), "f8")         # 权重和
-    rec_count = np.zeros((H, W), "f4")    # 每像素参与块数（诊断用）
-
-    tiles = [(y0, x0) for y0 in ys for x0 in xs]
-    K = max(1, a.nsamples)
-    r = max(4, a.tile // 8)
-    done = 0
-    for b0 in range(0, len(tiles), a.batch):
-        chunk = tiles[b0:b0 + a.batch]
-        feats, metas, valid = [], [], []
-        for (y0, x0) in chunk:
-            sl = (slice(y0, y0 + a.tile), slice(x0, x0 + a.tile))
-            xs_t = x_full[sl]
-            Vt, Et = V[sl], E[sl]
-            if Vt.sum() < 0.05 * Et.sum() or Et.sum() == 0:
+    if a.from_npy:
+        recon = np.load(a.from_npy).astype("f8")
+        assert recon.shape == (H, W), f"{a.from_npy} 形状 {recon.shape} 与网格 {(H, W)} 不符"
+        print(f"读入已保存重建 {a.from_npy}，跳过推理", flush=True)
+    else:
+        acc = np.zeros((H, W), "f8")          # 加权和
+        wacc = np.zeros((H, W), "f8")         # 权重和
+        tiles = [(y0, x0) for y0 in ys for x0 in xs]
+        r = max(4, a.tile // 8)
+        done = 0
+        for b0 in range(0, len(tiles), a.batch):
+            chunk = tiles[b0:b0 + a.batch]
+            feats, metas = [], []
+            for (y0, x0) in chunk:
+                sl = (slice(y0, y0 + a.tile), slice(x0, x0 + a.tile))
+                xs_t = x_full[sl]
+                Vt, Et = V[sl], E[sl]
+                if Et.sum() == 0:
+                    continue                              # 整块都是陆地，无需重建
+                if Vt.sum() == 0:
+                    # 高缺失率下可能出现整块零观测。以前这里直接跳过，导致整场留下
+                    # 大片 NaN（92% 缺失时占海洋 23%），而插值基线覆盖全部像素，
+                    # 两边比较的就不是同一批像素。现在照样出结果，中心值退回全局均值。
+                    mu = mu0
+                else:
+                    mu = float(xs_t[Vt].mean()) if a.center == "visible" else float(smooth[sl][Et].mean())
+                xn = np.where(E[sl], (xs_t - mu) / scale, 0.0).astype("f4")
+                Vf = Vt.astype("f4")[None]
+                Ef = Et.astype("f4")[None]
+                feats.append(np.concatenate([xn[None] * Vf, Vf, Ef] + (
+                    [crop_coarse(coarse_full, y0, x0, a.tile, (H, W), mu0, scale)[None]]
+                    if coarse_full is not None else [])))
+                metas.append((y0, x0, mu))
+            if not feats:
                 continue
-            mu = float(xs_t[Vt].mean()) if a.center == "visible" else float(smooth[sl][Et].mean())
-            xn = np.where(E[sl], (xs_t - mu) / scale, 0.0).astype("f4")
-            Vf = Vt.astype("f4")[None]
-            Ef = Et.astype("f4")[None]
-            feats.append(np.concatenate([xn[None] * Vf, Vf, Ef]))
-            metas.append((y0, x0, mu))
-        if not feats:
-            continue
-        n = len(feats)
-        cond = torch.from_numpy(np.stack(feats)).to(dev)
-        data_shape = (1, a.tile, a.tile)          # 扩散状态是单通道 SST，不是条件通道
-        init = torch.cat([torch.randn((1,) + data_shape, device=dev,
-                                      generator=torch.Generator(device=dev).manual_seed(7000 + 97 * (done + k))) * smax
-                          for k in range(K) for _ in range(n)])
-        with torch.no_grad():
-            rec = heun_sample(net, cond.repeat(K, 1, 1, 1), (n * K,) + data_shape,
-                              steps=a.steps, init=init, sigma_max=smax, reinject=a.reinject)
-        rec = rec.view(K, n, 1, a.tile, a.tile).mean(0)[:, 0].cpu().numpy()   # (n,H,W) 后验均值
-        for j, (y0, x0, mu) in enumerate(metas):
-            sl = (slice(y0, y0 + a.tile), slice(x0, x0 + a.tile))
-            wy = ramp(a.tile, r, y0 > 0, y0 + a.tile < H)
-            wx = ramp(a.tile, r, x0 > 0, x0 + a.tile < W)
-            w = np.outer(wy, wx)
-            acc[sl] += (rec[j] * scale + mu) * w
-            wacc[sl] += w
-            rec_count[sl] += 1
-        done += n
-        print(f"  完成 {done}/{len(tiles)} 块", flush=True)
+            n = len(feats)
+            cond = torch.from_numpy(np.stack(feats)).to(dev)
+            data_shape = (1, a.tile, a.tile)          # 扩散状态是单通道 SST，不是条件通道
+            init = torch.cat([torch.randn((1,) + data_shape, device=dev,
+                                          generator=torch.Generator(device=dev).manual_seed(7000 + 97 * (done + k))) * smax
+                              for k in range(K) for _ in range(n)])
+            with torch.no_grad():
+                rec = heun_sample(net, cond.repeat(K, 1, 1, 1), (n * K,) + data_shape,
+                                  steps=a.steps, init=init, sigma_max=smax, reinject=a.reinject)
+            rec = rec.view(K, n, 1, a.tile, a.tile).mean(0)[:, 0].cpu().numpy()   # (n,H,W) 后验均值
+            for j, (y0, x0, mu) in enumerate(metas):
+                sl = (slice(y0, y0 + a.tile), slice(x0, x0 + a.tile))
+                wy = ramp(a.tile, r, y0 > 0, y0 + a.tile < H)
+                wx = ramp(a.tile, r, x0 > 0, x0 + a.tile < W)
+                w = np.outer(wy, wx)
+                acc[sl] += (rec[j] * scale + mu) * w
+                wacc[sl] += w
+            done += n
+            print(f"  完成 {done}/{len(tiles)} 块", flush=True)
+        recon = np.where(wacc > 0, acc / np.maximum(wacc, 1e-9), np.nan)
 
-    recon = np.where(wacc > 0, acc / np.maximum(wacc, 1e-9), np.nan)
+    # ---- 整场线性插值（不是分块！云洞四周的观测在全域范围可用）----
+    interp = None
+    if not a.no_interp:
+        from scipy.interpolate import griddata
+        from scipy.ndimage import distance_transform_edt
+        _, (iy, ix) = distance_transform_edt(~V, return_indices=True)
+        interp = x_full[iy, ix].astype("f8")            # 兜底：全域最近邻
+        tgt = np.argwhere(L)
+        v = griddata(np.argwhere(V), x_full[V], tgt, method="linear")
+        ok = np.isfinite(v)
+        interp[tgt[ok, 0], tgt[ok, 1]] = v[ok]
+        print(f"整场线性插值完成：{len(tgt)} 个云洞像素，其中凸包内 {int(ok.sum())}", flush=True)
+
     err = np.where(L, np.abs(recon - x_full), np.nan)
     rmse = float(np.sqrt(np.nanmean((recon[L] - x_full[L]) ** 2)))
     bias = float(np.nanmean(recon[L] - x_full[L]))
-    print(f"整场云洞区 RMSE {rmse:.3f} °C，平均偏差 {bias:+.3f} °C，"
+    print(f"整场云洞区 模型 RMSE {rmse:.3f} °C，平均偏差 {bias:+.3f} °C，"
           f"云洞占海域 {L.sum()/E.sum():.0%}")
+    if interp is not None:
+        e2 = interp[L] - x_full[L]
+        r2 = float(np.sqrt(np.mean(e2 ** 2)))
+        print(f"整场云洞区 线性插值 RMSE {r2:.3f} °C，平均偏差 {float(e2.mean()):+.3f} °C")
 
     # ---- 出图 ----
     apply_paper_style()
     ext = (float(grids.LON[0]), float(grids.LON[-1]), float(grids.LAT[-1]), float(grids.LAT[0]))
     vmin, vmax = np.percentile(x_full[E], [1, 99])
-    emax = max(0.05, float(np.nanpercentile(err, 99)))
     land = ~E
     obs = np.where(V, x_full, np.nan)
+    err_l = np.where(L, np.abs(interp - x_full), np.nan) if interp is not None else None
+    cand = [err] + ([err_l] if err_l is not None else [])
+    emax = max(0.05, float(np.nanpercentile(np.concatenate([c[np.isfinite(c)] for c in cand]), 99)))
 
-    fig, axes = plt.subplots(1, 4, figsize=(15.5, 5.2))
-    heads = ["(a) Observation", "(b) Truth (MUR)", f"(c) Reconstruction", f"(d) |Error| (gap)"]
+    panels = [(compose(obs, E), sst_cmap(), vmin, vmax, "(a) Observation"),
+              (compose(x_full, E), sst_cmap(), vmin, vmax, "(b) Truth (MUR)"),
+              (compose(recon, E), sst_cmap(), vmin, vmax, f"(c) Diffusion (K={K})"),
+              (compose(err, E), err_cmap(), 0.0, emax, "(e) |Error| diffusion")]
+    if interp is not None:
+        panels.insert(3, (compose(interp, E), sst_cmap(), vmin, vmax, "(d) Linear interp (full domain)"))
+        panels.append((compose(err_l, E), err_cmap(), 0.0, emax, "(f) |Error| linear interp"))
+    ncol = len(panels)
+    fig, axes = plt.subplots(1, ncol, figsize=(3.6 * ncol + 0.8, 4.6))
+    axes = np.atleast_1d(axes)
     im_sst = None
-    for c, (f, cm, v0, v1) in enumerate([
-            (compose(obs, E), sst_cmap(), vmin, vmax),
-            (compose(x_full, E), sst_cmap(), vmin, vmax),
-            (compose(recon, E), sst_cmap(), vmin, vmax),
-            (compose(err, E), err_cmap(), 0.0, emax)]):
+    for c, (f, cm, v0, v1, head) in enumerate(panels):
         ax = axes[c]
         gray_base(ax, land, ext)
         im = draw(ax, f, land, cm, v0, v1, ext)
         style_axes(ax, True, c == 0, ext, np.arange(106, 124, 3), np.arange(16, 30, 2))
-        title(ax, heads[c])
-        if c == 2:
+        title(ax, head)
+        if cm is sst_cmap():
             im_sst = im
-        if c == 3:
+        if head.startswith("(c)"):
             annotate_metric(ax, [f"RMSE {rmse:.2f} °C", f"bias {bias:+.2f} °C"], fontsize=8)
+        if head.startswith("(d)"):
+            annotate_metric(ax, [f"RMSE {r2:.2f} °C", f"bias {float(e2.mean()):+.2f} °C"], fontsize=8)
     tname = json.load(open(os.path.join(d, "index.json")))[i]["time"][:10]
-    fig.suptitle(f"NSCS full-domain reconstruction — {tname}   (K={K}, tile {a.tile}/stride {a.stride})",
-                 y=0.98, fontsize=12, fontweight="bold")
-    fig.subplots_adjust(right=0.90, wspace=0.12, left=0.05, top=0.90, bottom=0.08)
-    cax = fig.add_axes([0.915, 0.25, 0.010, 0.55])
+    fig.suptitle(f"NSCS full-domain — {tname}   (K={K}, tile {a.tile}/stride {a.stride}, "
+                 f"cloud {L.sum()/E.sum():.0%} of ocean)", y=0.98, fontsize=12, fontweight="bold")
+    fig.subplots_adjust(right=0.93, wspace=0.12, left=0.03, top=0.88, bottom=0.06)
+    cax = fig.add_axes([0.945, 0.25, 0.008, 0.55])
     fig.colorbar(im_sst, cax=cax, label="SST (°C)")
     outdir = os.path.join(ROOT, "outputs", "reports", "figures")
     os.makedirs(outdir, exist_ok=True)
     out = os.path.join(outdir, f"full_{a.tag}.png")
     save_fig(fig, out, also_pdf=True)
     np.save(os.path.join(outdir, f"full_{a.tag}_recon.npy"), recon.astype("f4"))
+    if interp is not None:
+        np.save(os.path.join(outdir, f"full_{a.tag}_linear.npy"), interp.astype("f4"))
     print("写出", out)
 
 
