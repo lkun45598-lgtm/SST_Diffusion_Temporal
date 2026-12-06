@@ -1,0 +1,174 @@
+WARNING:__main__:
+*****************************************
+Setting OMP_NUM_THREADS environment variable for each process to be 1 in default, to avoid your system being overloaded, please further tune the variable for optimal performance in your application as needed. 
+*****************************************
+归一化 center visible scale 1.2440
+stage mur patch 256 frames 1 batch 4x1x4卡 lr 0.0001 参数量 61.8M （空间 61.8M + 时序 0.00M）joint_ratio 0.2
+/home/lz/miniconda3/envs/pytorch/lib/python3.10/site-packages/torch/autograd/graph.py:825: UserWarning: Grad strides do not match bucket view strides. This may indicate grad was not created according to the gradient layout contract, or that the param's strides changed since DDP was constructed.  This is not an error, but may impair performance.
+grad.sizes() = [256, 256, 1, 1], strides() = [256, 1, 256, 256]
+bucket_view.sizes() = [256, 256, 1, 1], strides() = [256, 1, 1, 1] (Triggered internally at /opt/conda/conda-bld/pytorch_1729647352509/work/torch/csrc/distributed/c10d/reducer.cpp:327.)
+  return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass
+/home/lz/miniconda3/envs/pytorch/lib/python3.10/site-packages/torch/autograd/graph.py:825: UserWarning: Grad strides do not match bucket view strides. This may indicate grad was not created according to the gradient layout contract, or that the param's strides changed since DDP was constructed.  This is not an error, but may impair performance.
+grad.sizes() = [256, 256, 1, 1], strides() = [256, 1, 256, 256]
+bucket_view.sizes() = [256, 256, 1, 1], strides() = [256, 1, 1, 1] (Triggered internally at /opt/conda/conda-bld/pytorch_1729647352509/work/torch/csrc/distributed/c10d/reducer.cpp:327.)
+  return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass
+/home/lz/miniconda3/envs/pytorch/lib/python3.10/site-packages/torch/autograd/graph.py:825: UserWarning: Grad strides do not match bucket view strides. This may indicate grad was not created according to the gradient layout contract, or that the param's strides changed since DDP was constructed.  This is not an error, but may impair performance.
+grad.sizes() = [256, 256, 1, 1], strides() = [256, 1, 256, 256]
+bucket_view.sizes() = [256, 256, 1, 1], strides() = [256, 1, 1, 1] (Triggered internally at /opt/conda/conda-bld/pytorch_1729647352509/work/torch/csrc/distributed/c10d/reducer.cpp:327.)
+  return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass
+/home/lz/miniconda3/envs/pytorch/lib/python3.10/site-packages/torch/autograd/graph.py:825: UserWarning: Grad strides do not match bucket view strides. This may indicate grad was not created according to the gradient layout contract, or that the param's strides changed since DDP was constructed.  This is not an error, but may impair performance.
+grad.sizes() = [256, 256, 1, 1], strides() = [256, 1, 256, 256]
+bucket_view.sizes() = [256, 256, 1, 1], strides() = [256, 1, 1, 1] (Triggered internally at /opt/conda/conda-bld/pytorch_1729647352509/work/torch/csrc/distributed/c10d/reducer.cpp:327.)
+  return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass
+step 20/3000 loss 1.1688 σ̄ 26.15 557 ms/step mem 20.0GiB
+step 40/3000 loss 0.7490 σ̄ 49.05 523 ms/step mem 20.0GiB
+step 60/3000 loss 0.7122 σ̄ 10.72 513 ms/step mem 20.0GiB
+step 80/3000 loss 0.5673 σ̄ 25.96 507 ms/step mem 20.0GiB
+step 100/3000 loss 0.4778 σ̄ 22.58 504 ms/step mem 20.0GiB
+step 120/3000 loss 0.4902 σ̄ 34.41 502 ms/step mem 20.0GiB
+step 140/3000 loss 0.4471 σ̄ 5.16 499 ms/step mem 20.0GiB
+step 160/3000 loss 0.4205 σ̄ 30.80 498 ms/step mem 20.0GiB
+step 180/3000 loss 0.3604 σ̄ 17.23 498 ms/step mem 20.0GiB
+step 200/3000 loss 0.3767 σ̄ 13.46 497 ms/step mem 20.0GiB
+step 220/3000 loss 0.4508 σ̄ 5.11 497 ms/step mem 20.0GiB
+step 240/3000 loss 0.3683 σ̄ 57.47 497 ms/step mem 20.0GiB
+step 260/3000 loss 0.3296 σ̄ 26.28 497 ms/step mem 20.0GiB
+step 280/3000 loss 0.2330 σ̄ 6.98 496 ms/step mem 20.0GiB
+step 300/3000 loss 0.2116 σ̄ 10.11 496 ms/step mem 20.0GiB
+step 320/3000 loss 0.4149 σ̄ 2.80 496 ms/step mem 20.0GiB
+step 340/3000 loss 0.2907 σ̄ 11.60 496 ms/step mem 20.0GiB
+step 360/3000 loss 0.2865 σ̄ 20.13 495 ms/step mem 20.0GiB
+step 380/3000 loss 0.1832 σ̄ 14.09 495 ms/step mem 20.0GiB
+step 400/3000 loss 0.2783 σ̄ 17.52 495 ms/step mem 20.0GiB
+step 420/3000 loss 0.2711 σ̄ 11.63 494 ms/step mem 20.0GiB
+step 440/3000 loss 0.2330 σ̄ 26.59 494 ms/step mem 20.0GiB
+step 460/3000 loss 0.2415 σ̄ 9.53 494 ms/step mem 20.0GiB
+step 480/3000 loss 0.2108 σ̄ 27.51 493 ms/step mem 20.0GiB
+step 500/3000 loss 0.2417 σ̄ 3.99 493 ms/step mem 20.0GiB
+step 520/3000 loss 0.2022 σ̄ 16.66 496 ms/step mem 20.0GiB
+step 540/3000 loss 0.1966 σ̄ 5.48 496 ms/step mem 20.0GiB
+step 560/3000 loss 0.2169 σ̄ 12.02 495 ms/step mem 20.0GiB
+step 580/3000 loss 0.1566 σ̄ 4.56 495 ms/step mem 20.0GiB
+step 600/3000 loss 0.2458 σ̄ 13.06 495 ms/step mem 20.0GiB
+step 620/3000 loss 0.1728 σ̄ 19.19 495 ms/step mem 20.0GiB
+step 640/3000 loss 0.2041 σ̄ 16.71 494 ms/step mem 20.0GiB
+step 660/3000 loss 0.1931 σ̄ 9.46 494 ms/step mem 20.0GiB
+step 680/3000 loss 0.1546 σ̄ 7.49 494 ms/step mem 20.0GiB
+step 700/3000 loss 0.1758 σ̄ 12.03 494 ms/step mem 20.0GiB
+step 720/3000 loss 0.1401 σ̄ 13.99 494 ms/step mem 20.0GiB
+step 740/3000 loss 0.1673 σ̄ 16.41 494 ms/step mem 20.0GiB
+step 760/3000 loss 0.2382 σ̄ 4.61 494 ms/step mem 20.0GiB
+step 780/3000 loss 0.1884 σ̄ 7.86 493 ms/step mem 20.0GiB
+step 800/3000 loss 0.1992 σ̄ 1.04 493 ms/step mem 20.0GiB
+step 820/3000 loss 0.1820 σ̄ 16.18 493 ms/step mem 20.0GiB
+step 840/3000 loss 0.1404 σ̄ 21.21 493 ms/step mem 20.0GiB
+step 860/3000 loss 0.1470 σ̄ 9.56 493 ms/step mem 20.0GiB
+step 880/3000 loss 0.1604 σ̄ 19.15 493 ms/step mem 20.0GiB
+step 900/3000 loss 0.1238 σ̄ 13.23 493 ms/step mem 20.0GiB
+step 920/3000 loss 0.1616 σ̄ 8.50 493 ms/step mem 20.0GiB
+step 940/3000 loss 0.1495 σ̄ 9.59 493 ms/step mem 20.0GiB
+step 960/3000 loss 0.1451 σ̄ 13.55 493 ms/step mem 20.0GiB
+step 980/3000 loss 0.1648 σ̄ 11.04 493 ms/step mem 20.0GiB
+step 1000/3000 loss 0.1344 σ̄ 4.77 493 ms/step mem 20.0GiB
+step 1020/3000 loss 0.1274 σ̄ 30.45 495 ms/step mem 20.0GiB
+step 1040/3000 loss 0.1320 σ̄ 16.21 495 ms/step mem 20.0GiB
+step 1060/3000 loss 0.1344 σ̄ 27.80 495 ms/step mem 20.0GiB
+step 1080/3000 loss 0.1367 σ̄ 10.23 495 ms/step mem 20.0GiB
+step 1100/3000 loss 0.1681 σ̄ 12.78 495 ms/step mem 20.0GiB
+step 1120/3000 loss 0.1180 σ̄ 7.75 495 ms/step mem 20.0GiB
+step 1140/3000 loss 0.1697 σ̄ 9.02 495 ms/step mem 20.0GiB
+step 1160/3000 loss 0.1466 σ̄ 12.07 495 ms/step mem 20.0GiB
+step 1180/3000 loss 0.1510 σ̄ 58.54 495 ms/step mem 20.0GiB
+step 1200/3000 loss 0.1844 σ̄ 29.05 494 ms/step mem 20.0GiB
+step 1220/3000 loss 0.1130 σ̄ 24.79 494 ms/step mem 20.0GiB
+step 1240/3000 loss 0.0993 σ̄ 10.55 494 ms/step mem 20.0GiB
+step 1260/3000 loss 0.1398 σ̄ 24.93 494 ms/step mem 20.0GiB
+step 1280/3000 loss 0.1348 σ̄ 11.51 494 ms/step mem 20.0GiB
+step 1300/3000 loss 0.1285 σ̄ 22.84 494 ms/step mem 20.0GiB
+step 1320/3000 loss 0.1567 σ̄ 5.94 494 ms/step mem 20.0GiB
+step 1340/3000 loss 0.1311 σ̄ 7.47 494 ms/step mem 20.0GiB
+step 1360/3000 loss 0.1253 σ̄ 3.83 493 ms/step mem 20.0GiB
+step 1380/3000 loss 0.1174 σ̄ 23.76 493 ms/step mem 20.0GiB
+step 1400/3000 loss 0.1201 σ̄ 12.90 493 ms/step mem 20.0GiB
+step 1420/3000 loss 0.1393 σ̄ 11.59 493 ms/step mem 20.0GiB
+step 1440/3000 loss 0.1115 σ̄ 14.51 493 ms/step mem 20.0GiB
+step 1460/3000 loss 0.1286 σ̄ 21.34 493 ms/step mem 20.0GiB
+step 1480/3000 loss 0.1145 σ̄ 6.50 493 ms/step mem 20.0GiB
+step 1500/3000 loss 0.1429 σ̄ 18.86 493 ms/step mem 20.0GiB
+step 1520/3000 loss 0.1151 σ̄ 17.35 494 ms/step mem 20.0GiB
+step 1540/3000 loss 0.1282 σ̄ 6.27 494 ms/step mem 20.0GiB
+step 1560/3000 loss 0.1324 σ̄ 39.22 494 ms/step mem 20.0GiB
+step 1580/3000 loss 0.1391 σ̄ 5.55 494 ms/step mem 20.0GiB
+step 1600/3000 loss 0.1325 σ̄ 4.43 494 ms/step mem 20.0GiB
+step 1620/3000 loss 0.0965 σ̄ 6.02 494 ms/step mem 20.0GiB
+step 1640/3000 loss 0.1500 σ̄ 44.56 494 ms/step mem 20.0GiB
+step 1660/3000 loss 0.1112 σ̄ 9.40 494 ms/step mem 20.0GiB
+step 1680/3000 loss 0.1234 σ̄ 5.57 494 ms/step mem 20.0GiB
+step 1700/3000 loss 0.0999 σ̄ 13.42 494 ms/step mem 20.0GiB
+step 1720/3000 loss 0.1357 σ̄ 11.24 494 ms/step mem 20.0GiB
+step 1740/3000 loss 0.1441 σ̄ 16.73 494 ms/step mem 20.0GiB
+step 1760/3000 loss 0.1357 σ̄ 5.13 494 ms/step mem 20.0GiB
+step 1780/3000 loss 0.1037 σ̄ 7.09 494 ms/step mem 20.0GiB
+step 1800/3000 loss 0.1311 σ̄ 32.76 494 ms/step mem 20.0GiB
+step 1820/3000 loss 0.1098 σ̄ 6.23 494 ms/step mem 20.0GiB
+step 1840/3000 loss 0.1204 σ̄ 5.40 494 ms/step mem 20.0GiB
+step 1860/3000 loss 0.1293 σ̄ 15.06 494 ms/step mem 20.0GiB
+step 1880/3000 loss 0.1066 σ̄ 9.13 494 ms/step mem 20.0GiB
+step 1900/3000 loss 0.1062 σ̄ 7.54 494 ms/step mem 20.0GiB
+step 1920/3000 loss 0.0965 σ̄ 9.25 494 ms/step mem 20.0GiB
+step 1940/3000 loss 0.0970 σ̄ 5.59 494 ms/step mem 20.0GiB
+step 1960/3000 loss 0.1052 σ̄ 8.74 494 ms/step mem 20.0GiB
+step 1980/3000 loss 0.1039 σ̄ 9.86 494 ms/step mem 20.0GiB
+step 2000/3000 loss 0.0941 σ̄ 4.83 494 ms/step mem 20.0GiB
+step 2020/3000 loss 0.1477 σ̄ 6.84 496 ms/step mem 20.0GiB
+step 2040/3000 loss 0.1113 σ̄ 9.11 496 ms/step mem 20.0GiB
+step 2060/3000 loss 0.1058 σ̄ 7.35 496 ms/step mem 20.0GiB
+step 2080/3000 loss 0.1044 σ̄ 10.16 496 ms/step mem 20.0GiB
+step 2100/3000 loss 0.0936 σ̄ 10.70 496 ms/step mem 20.0GiB
+step 2120/3000 loss 0.0882 σ̄ 8.07 496 ms/step mem 20.0GiB
+step 2140/3000 loss 0.0897 σ̄ 7.56 495 ms/step mem 20.0GiB
+step 2160/3000 loss 0.0826 σ̄ 45.60 495 ms/step mem 20.0GiB
+step 2180/3000 loss 0.1039 σ̄ 17.83 495 ms/step mem 20.0GiB
+step 2200/3000 loss 0.1058 σ̄ 6.85 495 ms/step mem 20.0GiB
+step 2220/3000 loss 0.0785 σ̄ 25.66 495 ms/step mem 20.0GiB
+step 2240/3000 loss 0.0884 σ̄ 8.12 495 ms/step mem 20.0GiB
+step 2260/3000 loss 0.0779 σ̄ 12.84 495 ms/step mem 20.0GiB
+step 2280/3000 loss 0.1093 σ̄ 15.68 495 ms/step mem 20.0GiB
+step 2300/3000 loss 0.1064 σ̄ 21.84 495 ms/step mem 20.0GiB
+step 2320/3000 loss 0.0912 σ̄ 10.16 495 ms/step mem 20.0GiB
+step 2340/3000 loss 0.1084 σ̄ 13.42 495 ms/step mem 20.0GiB
+step 2360/3000 loss 0.0829 σ̄ 23.68 495 ms/step mem 20.0GiB
+step 2380/3000 loss 0.0954 σ̄ 19.89 495 ms/step mem 20.0GiB
+step 2400/3000 loss 0.1031 σ̄ 19.41 495 ms/step mem 20.0GiB
+step 2420/3000 loss 0.1131 σ̄ 6.93 495 ms/step mem 20.0GiB
+step 2440/3000 loss 0.1079 σ̄ 3.17 495 ms/step mem 20.0GiB
+step 2460/3000 loss 0.0965 σ̄ 4.27 495 ms/step mem 20.0GiB
+step 2480/3000 loss 0.0899 σ̄ 8.95 495 ms/step mem 20.0GiB
+step 2500/3000 loss 0.0899 σ̄ 9.06 495 ms/step mem 20.0GiB
+step 2520/3000 loss 0.0847 σ̄ 11.09 496 ms/step mem 20.0GiB
+step 2540/3000 loss 0.0895 σ̄ 12.15 496 ms/step mem 20.0GiB
+step 2560/3000 loss 0.0858 σ̄ 16.40 496 ms/step mem 20.0GiB
+step 2580/3000 loss 0.0986 σ̄ 4.66 496 ms/step mem 20.0GiB
+step 2600/3000 loss 0.0753 σ̄ 16.40 496 ms/step mem 20.0GiB
+step 2620/3000 loss 0.1000 σ̄ 9.96 496 ms/step mem 20.0GiB
+step 2640/3000 loss 0.1171 σ̄ 12.25 496 ms/step mem 20.0GiB
+step 2660/3000 loss 0.0971 σ̄ 11.50 496 ms/step mem 20.0GiB
+step 2680/3000 loss 0.1006 σ̄ 16.23 496 ms/step mem 20.0GiB
+step 2700/3000 loss 0.1014 σ̄ 4.16 496 ms/step mem 20.0GiB
+step 2720/3000 loss 0.0965 σ̄ 7.84 496 ms/step mem 20.0GiB
+step 2740/3000 loss 0.1069 σ̄ 11.04 496 ms/step mem 20.0GiB
+step 2760/3000 loss 0.0869 σ̄ 10.95 496 ms/step mem 20.0GiB
+step 2780/3000 loss 0.0907 σ̄ 47.01 496 ms/step mem 20.0GiB
+step 2800/3000 loss 0.0774 σ̄ 13.39 496 ms/step mem 20.0GiB
+step 2820/3000 loss 0.0736 σ̄ 9.10 495 ms/step mem 20.0GiB
+step 2840/3000 loss 0.0741 σ̄ 16.83 495 ms/step mem 20.0GiB
+step 2860/3000 loss 0.0723 σ̄ 8.92 495 ms/step mem 20.0GiB
+step 2880/3000 loss 0.0727 σ̄ 11.24 495 ms/step mem 20.0GiB
+step 2900/3000 loss 0.0782 σ̄ 3.44 495 ms/step mem 20.0GiB
+step 2920/3000 loss 0.0769 σ̄ 7.60 495 ms/step mem 20.0GiB
+step 2940/3000 loss 0.0924 σ̄ 12.34 495 ms/step mem 20.0GiB
+step 2960/3000 loss 0.1056 σ̄ 23.58 495 ms/step mem 20.0GiB
+step 2980/3000 loss 0.0975 σ̄ 26.96 495 ms/step mem 20.0GiB
+step 3000/3000 loss 0.0989 σ̄ 55.73 495 ms/step mem 20.0GiB
+- 时序 关，frames 1，联合微调单帧 batch 次数 0 | - 目录：`20261205_1815_mur_sweep_4090_pm20` | - 步数 3000（0→3000），等效 batch 16（4×1×4卡）
+输出目录 /data1/user/lz/SST_Diffusion_Temperol/outputs/experiments/20261205_1815_mur_sweep_4090_pm20

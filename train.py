@@ -127,6 +127,9 @@ def main():
                     help="训练 σ 的 log-normal 均值；None = 读 model config（baseline.yaml 为 -1.2）")
     ap.add_argument("--p-std", type=float, default=None,
                     help="训练 σ 的 log-normal 标准差；None = 读 model config（baseline.yaml 为 1.2）")
+    ap.add_argument("--split", choices=["train", "all"], default="train",
+                    help="训练数据范围：train = 按时间 8:1:1 的前 80%%（2026-12-06 起默认）；"
+                         "all = 全部帧（之前的实验，验证日期与训练重叠）")
     # 时序（Stage 2/3）
     ap.add_argument("--temporal", action="store_true", help="挂 Temporal Adapter（Stage 2/3）")
     ap.add_argument("--temporal-levels", nargs="+", default=["32x32", "16x16"])
@@ -191,13 +194,16 @@ def main():
                temporal=a.temporal, temporal_levels=a.temporal_levels, joint_ratio=a.joint_ratio,
                freeze_spatial_steps=a.freeze_spatial_steps, init_from=a.init_from,
                center=a.center, norm_scale=a.norm_scale or None,
-               ema_halflife_kimg=a.ema_halflife, P_mean=p_mean, P_std=p_std)
+               ema_halflife_kimg=a.ema_halflife, P_mean=p_mean, P_std=p_std, split=a.split)
     if rank == 0:
         yaml.safe_dump(cfg, open(os.path.join(out, "config.yaml"), "w"), allow_unicode=True)
 
     ds = SSTDataset(a.stage, patch=a.patch, frames=a.frames, length=10 ** 6,
                     ratio=(a.ratio_min, a.ratio_max), seed=rank, center=a.center,
-                    scale=a.norm_scale or None)
+                    scale=a.norm_scale or None, split=a.split)
+    if rank == 0 and a.split != "all":
+        print(f"数据划分 {a.split}：{ds.split_range[0][:10]} → {ds.split_range[1][:10]}，"
+              f"{len(ds.starts)} 个起点", flush=True)
     loader = torch.utils.data.DataLoader(ds, batch_size=a.batch, shuffle=False,
                                          num_workers=a.workers, drop_last=True,
                                          persistent_workers=a.workers > 0)
@@ -206,7 +212,7 @@ def main():
     if a.temporal and a.frames > 1 and a.joint_ratio > 0:
         ds1 = SSTDataset(a.stage, patch=a.patch, frames=1, length=10 ** 6,
                          ratio=(a.ratio_min, a.ratio_max), seed=12345 + rank, center=a.center,
-                         scale=a.norm_scale or None)
+                         scale=a.norm_scale or None, split=a.split)
         img_loader = torch.utils.data.DataLoader(ds1, batch_size=a.batch * a.frames, shuffle=False,
                                                  num_workers=max(a.workers // 2, 0), drop_last=True,
                                                  persistent_workers=a.workers > 1)

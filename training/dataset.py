@@ -24,6 +24,49 @@ from .cloudmask import get_bank
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STEP = {"mur": np.timedelta64(1, "D"), "llc": np.timedelta64(1, "h"), "jaxa": np.timedelta64(1, "h")}
 MIN_OCEAN, MIN_OBS = 0.3, 0.3        # patch 内海域 / 有效观测占比下限
+SPLIT_FRAC = (0.8, 0.1, 0.1)         # train / val / test（用户 2026-12-06 指定 8:1:1）
+SPLIT_IDS = {"train": 0, "val": 1, "test": 2}
+# 划分方式（用户 2026-12-06 指定）：
+#   chrono  ：整体按时间顺序切（MUR 24 年、JAXA 10 年，时间够长，季节自然覆盖）
+#   monthly ：每个自然月内部按时间顺序切（LLC 只有约 14 个月，整体切会让 val/test 全落在秋季）
+SPLIT_MODE = {"mur": "chrono", "jaxa": "chrono", "llc": "monthly"}
+
+
+def _cut(n, frac=SPLIT_FRAC):
+    a = int(round(n * frac[0]))
+    b = int(round(n * (frac[0] + frac[1])))
+    lab = np.zeros(n, "i1")
+    lab[a:b], lab[b:] = 1, 2
+    return lab
+
+
+def split_labels(t, mode="chrono", frac=SPLIT_FRAC):
+    """逐帧划分标签：0=train 1=val 2=test。t 须按时间升序。
+
+    chrono ：全部帧按时间顺序 8:1:1。
+    monthly：每个自然月内按时间顺序 8:1:1（月初 train、月中后段 val、月末 test）。
+    多帧窗口是否合法由调用方检查"窗口内所有帧同一标签"，因此窗口不会跨段。
+    """
+    assert np.all(np.diff(t) > np.timedelta64(0, "s")), "时间戳必须严格升序"
+    if mode == "chrono":
+        return _cut(len(t), frac)
+    assert mode == "monthly", mode
+    month = t.astype("datetime64[M]")
+    lab = np.empty(len(t), "i1")
+    for m in np.unique(month):
+        idx = np.where(month == m)[0]
+        lab[idx] = _cut(len(idx), frac)
+    return lab
+
+
+def split_bounds(t, frac=SPLIT_FRAC):
+    """chrono 模式下各段的 [起, 止) 时间，只用于日志打印。"""
+    lab = _cut(len(t), frac)
+    out = {}
+    for name, k in SPLIT_IDS.items():
+        i = np.where(lab == k)[0]
+        out[name] = (t[i[0]], t[i[-1]] + np.timedelta64(1, "s"))
+    return out
 
 
 def load_norm(path=None):
@@ -33,14 +76,17 @@ def load_norm(path=None):
 
 class SSTDataset(torch.utils.data.Dataset):
     def __init__(self, source, patch=256, frames=1, length=10000, ratio=(0.1, 0.8), seed=0,
-                 center="global", scale=None):
+                 center="global", scale=None, split="all"):
         """center="global"：x_norm=(x-mu_全局)/scale（2026-12-05 之前的做法）；
         center="visible"：mu 换成本样本 V 内（整窗口所有帧）观测的均值；只用观测像素，不泄漏云洞真值。
         scale=None 用 norm.yaml 的全局 std；center="visible" 时应传入 patch 内 std 的 RMS，
-        否则归一化后的信号 std 远小于 1，与 sigma_data 不匹配（实测 0.30 vs 设计值 1.0）。"""
+        否则归一化后的信号 std 远小于 1，与 sigma_data 不匹配（实测 0.30 vs 设计值 1.0）。
+        split="train"/"val"/"test"：按时间顺序 8:1:1 切分，多帧窗口整段必须落在同一段内；
+        "all"：不切分（2026-12-06 之前的全部实验都是这样，训练与验证日期重叠）。"""
         assert source in ("mur", "llc", "jaxa")
         assert center in ("global", "visible")
-        self.center = center
+        assert split in ("all", "train", "val", "test")
+        self.center, self.split = center, split
         self.source, self.patch, self.T, self.length = source, patch, frames, length
         self.ratio, self.seed = ratio, seed
         self.mu, self.scale_global = load_norm()
@@ -59,13 +105,21 @@ class SSTDataset(torch.utils.data.Dataset):
         if source == "jaxa":                                   # 有效观测比例太低的帧没有训练价值
             ok &= self.stats >= MIN_OBS * self.ocean.mean()
         # 合法起点：窗口内每帧完成、且时间戳严格等间隔
+        if split != "all":
+            self.split_mode = SPLIT_MODE[source]
+            lab = split_labels(self.t, self.split_mode)
+            want = SPLIT_IDS[split]
+            sel = np.where(lab == want)[0]
+            self.split_range = (str(self.t[sel[0]]), str(self.t[sel[-1]]))
         starts = []
         for i in np.where(ok[: self.N - frames + 1])[0]:
+            if split != "all" and not np.all(lab[i:i + frames] == want):
+                continue                                       # 整个窗口必须落在本段内，防止跨段泄漏
             if ok[i:i + frames].all() and (frames == 1 or
                     np.all(np.diff(self.t[i:i + frames]) == STEP[source])):
                 starts.append(i)
         self.starts = np.array(starts)
-        assert len(self.starts) > 0, f"{source}: 没有可用窗口"
+        assert len(self.starts) > 0, f"{source}/{split}: 没有可用窗口"
 
     def __len__(self):
         return self.length

@@ -136,6 +136,9 @@ def main():
     ap.add_argument("--weights", choices=["model", "ema"], default="model",
                     help="评估哪套权重；EMA 半衰期 500 kimg 在等效 batch 16 下 2 万步仍残留 64% 初始化，默认用 model")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--split", choices=["val", "test", "train", "all"], default="val",
+                    help="验证集取哪一段（按时间 8:1:1）。默认 val；all = 不切分，"
+                         "与 2026-12-06 之前的历史数字可比，但那些日期训练时见过")
     a = ap.parse_args()
 
     dev = torch.device(a.device)
@@ -153,8 +156,11 @@ def main():
           f"{sum(p.numel() for p in net.parameters())/1e6:.1f}M", flush=True)
 
     center = cfg.get("center", "global")             # 旧 ckpt 无此字段 = 全局中心
-    ds = SSTDataset(stage, patch=patch, frames=1, length=10 ** 6, seed=VAL_SEED, center=center)
-    print(f"归一化中心 {center}", flush=True)
+    ds = SSTDataset(stage, patch=patch, frames=1, length=10 ** 6, seed=VAL_SEED, center=center,
+                    split=a.split)
+    print(f"归一化中心 {center}；数据划分 {a.split}"
+          + (f"（{ds.split_range[0][:10]} → {ds.split_range[1][:10]}，{len(ds.starts)} 个起点）"
+             if a.split != "all" else "（不切分，历史可比但训练时见过）"), flush=True)
     make_cond = _load_make_cond()
     rows = []
 

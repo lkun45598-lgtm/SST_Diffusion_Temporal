@@ -1,0 +1,16 @@
+载入 outputs/experiments/20261205_1724_mur_sweep_4090_pm12/ckpt_step001000.pt @ step 1000，stage mur，patch 256，61.8M
+归一化中心 visible
+# 评估 / mur / sample
+
+- checkpoint：`ckpt_step001000.pt` @ step 1000
+- 固定验证样本 8 个（seed 20261205，与历史结果可比）
+- 指标只在 L（被遮挡且有真值）区、单位 °C
+
+## 端到端采样
+
+- RMSE 0.719 °C，MAE 0.551 °C，VRMSE 2.547
+- 梯度相对误差 0.096，方向误差 17.84°
+- 高频占比 预测 0.007 / 真值 0.003
+- HH 子带 预测 8.0605 / 真值 8.0398
+
+写出 /data1/user/lz/SST_Diffusion_Temperol/outputs/reports/eval/4090_pm12_s1000.md

@@ -57,6 +57,8 @@ def main():
     ap.add_argument("--weights", choices=["model", "ema"], default="model",
                     help="评估哪套权重；EMA 半衰期 500 kimg 在等效 batch 16 下 2 万步仍残留 64% 初始化，默认用 model")
     ap.add_argument("--tag", default="recon")
+    ap.add_argument("--split", choices=["val", "test", "train", "all"], default="val",
+                    help="验证样本取哪一段（按时间 8:1:1）；all = 与历史图可比但训练时见过")
     a = ap.parse_args()
 
     dev = torch.device(a.device)
@@ -71,7 +73,7 @@ def main():
     make_cond = _load_make_cond()
 
     ds = SSTDataset(cfg.get("stage", ck.get("stage", "mur")), patch=patch, frames=1, length=10 ** 6,
-                    seed=VAL_SEED, center=cfg.get("center", "global"))
+                    seed=VAL_SEED, center=cfg.get("center", "global"), split=a.split)
     items = [{k: (v[None] if torch.is_tensor(v) else v) for k, v in ds[i].items()}
              for i in range(a.n)]
 
