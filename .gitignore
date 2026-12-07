@@ -13,3 +13,12 @@ outputs/reports/**/*.png
 outputs/reports/**/*.pdf
 outputs/reports/transfer.log
 outputs/reports/cache_logs/
+
+# Generated experiments and local runtime files.
+outputs/
+*.npz
+*.dat
+*.tar.gz
+.env
+.env.*
+.venv/

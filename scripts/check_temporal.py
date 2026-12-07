@@ -7,6 +7,9 @@
      而空间骨干本身逐帧独立，不加 adapter 时其它帧不变；
   5. 梯度：新增参数有梯度，零初始化的输出层第一步就有非零梯度；
   6. 一步训练后初始 Stage 1 权重 + adapter 的损失有限，参数在更新。
+  7. 因果版（causal=True）：初始化同样恒等；扰动第 k 帧只影响 ≥k 的帧，<k 的帧逐位不变；
+     双向版（对照）扰动第 k 帧会影响 k-1 帧；
+  8. 网络里不存在的层级直接报错（不再静默忽略）。
 CPU 小模型即可，不占 GPU。输出 outputs/reports/temporal_check.md
 """
 import copy, os, sys
@@ -107,6 +110,56 @@ if __name__ == "__main__":
         y3 = net(x, sig, cond, frames=T)
     ck("更新一步后输出变化（adapter 已离开恒等）", float((y3 - y1).abs().max()) > 1e-6,
        f"max|Δ|={float((y3-y1).abs().max()):.2e}")
+
+    # 7. 因果版
+    def nonzero_adapters(m):
+        for mm in m.modules():
+            if isinstance(mm, TemporalAdapter):
+                torch.nn.init.normal_(mm.conv2.weight, std=0.1)
+
+    def build_nz(causal):
+        n = copy.deepcopy(base_nz.__class__.__new__(base_nz.__class__)) if False else copy.deepcopy(base)
+        n.model.load_state_dict(base_nz.model.state_dict(), strict=False)   # 非零输出层，才能测传播
+        attach_temporal(n, levels=("16x16", "32x32"), verbose=False, causal=causal)
+        return n
+
+    nc = build_nz(True); nc.eval()
+    with torch.no_grad():
+        yc0 = nc(x, sig, cond, frames=T)
+        yb0 = base_nz(x, sig, cond)
+    ck("因果版初始化恒等（零初始化）", float((yc0 - yb0).abs().max()) < 1e-6,
+       f"max|Δ|={float((yc0-yb0).abs().max()):.2e}")
+    torch.manual_seed(1)
+    nonzero_adapters(nc); nc.eval()
+    nb = build_nz(False)
+    torch.manual_seed(1)
+    nonzero_adapters(nb); nb.eval()
+    k = 2                                                     # 扰动第 0 个视频的第 k 帧
+    xk = x.clone(); xk[k] += torch.randn_like(xk[k])
+    with torch.no_grad():
+        ca, cb = nc(x, sig, cond, frames=T), nc(xk, sig, cond, frames=T)
+        ba2, bb2 = nb(x, sig, cond, frames=T), nb(xk, sig, cond, frames=T)
+    past_c = float((ca[:k] - cb[:k]).abs().max())
+    fut_c = float((ca[k + 1:T] - cb[k + 1:T]).abs().max())
+    past_b = float((ba2[:k] - bb2[:k]).abs().max())
+    ck(f"因果版：扰动第 {k} 帧，之前的帧逐位不变", past_c == 0.0, f"max|Δ|={past_c:.2e}")
+    ck(f"因果版：扰动第 {k} 帧，之后的帧会变", fut_c > 1e-4, f"max|Δ|={fut_c:.2e}")
+    ck(f"双向版（对照）：扰动第 {k} 帧会影响之前的帧", past_b > 1e-4, f"max|Δ|={past_b:.2e}")
+    ck("因果版：不同视频之间互不影响", float((ca[T:] - cb[T:]).abs().max()) == 0.0)
+    # 因果版梯度
+    nc.train()
+    lc, _ = edm_loss(nc, x, cond, L, frames=T)
+    lc.backward()
+    gc_ok = all(p.grad is not None and bool(torch.isfinite(p.grad).all())
+                for n_, p in nc.named_parameters() if ".temporal." in n_)
+    ck("因果版：adapter 梯度存在且有限，损失有限", gc_ok and bool(torch.isfinite(lc)), f"loss={float(lc):.4f}")
+
+    # 8. 不存在的层级报错
+    try:
+        attach_temporal(copy.deepcopy(base), levels=("8x8",), verbose=False)
+        ck("不存在的层级报错", False, "没有报错")
+    except ValueError as e:
+        ck("不存在的层级报错", True, f"({str(e)[:60]})")
 
     lines.append("")
     lines.append(f"**结论：{'通过' if not fails else '失败 ' + str(fails)}**")

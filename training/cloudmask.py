@@ -54,11 +54,13 @@ class RealCloudBank:
         idxs = list(range(i, i + T)) if cons else [i] * T
         return np.stack([self.missing(j, sl) & region for j in idxs])
 
-    def sample(self, sl, region, T, rng, ratio=(0.1, 0.8), tries=300, return_index=False):
+    def sample(self, sl, region, T, rng, ratio=(0.1, 0.8), tries=300, return_index=False,
+               ratio_frame=0):
         """返回 (T,P,P) bool 云洞掩码：真实 JAXA 缺失掩码一比一搬过来，不改形状。
 
         只做"换帧重抽"：缺失率（相对 region）不在 ratio 区间就丢弃，抽下一帧。
-        多帧窗口用连续小时的真实掩码；缺失率以窗口第 0 帧为准。
+        多帧窗口用连续小时的真实掩码；缺失率以窗口第 ratio_frame 帧为准（默认 0 = 旧行为；
+        只重建最后一帧时传 -1，让被重建帧的缺失率服从目标分布）。
         return_index=True 时额外返回所用 JAXA 帧号（全局场需要同一帧的整帧掩码）。
         """
         n_reg = max(int(region.sum()), 1)
@@ -67,7 +69,7 @@ class RealCloudBank:
         for _ in range(tries):
             i = int(pool[rng.integers(len(pool))])
             m = self.raw(i, sl, region, T)
-            r = float(m[0].sum()) / n_reg
+            r = float(m[ratio_frame].sum()) / n_reg
             if ratio[0] <= r <= ratio[1]:
                 return (m, i) if return_index else m
             gap = min(abs(r - ratio[0]), abs(r - ratio[1]))

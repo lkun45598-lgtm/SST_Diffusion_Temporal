@@ -22,8 +22,14 @@ from training.dataset import SSTDataset  # noqa: E402
 VAL_SEED = 20261205          # 必须与 evaluate.py / plot_recon.py 相同
 
 
-def fill(method, y, V, E):
-    """y 为 °C（V 外无意义），V/E bool；返回整幅填充场。"""
+def fill(method, y, V, E, fallback=np.nan):
+    """y 为 °C（V 外无意义），V/E bool；返回整幅填充场。
+
+    观测点不足 3 个（本地全缺失）时插值无定义，整幅返回 fallback（评估时传全局 mu，
+    即"无观测就猜气候均值"，让基线与模型在同一批像素上配对）。
+    """
+    if int(V.sum()) < 3:
+        return np.full(y.shape, fallback, dtype=np.float64)
     if method == "mean":
         return np.full_like(y, y[V].mean())
     if method == "nearest":
@@ -33,7 +39,10 @@ def fill(method, y, V, E):
         pts = np.argwhere(V)
         tgt = np.argwhere(E & ~V)
         out = fill("nearest", y, V, E)
-        v = griddata(pts, y[V], tgt, method="linear")
+        try:
+            v = griddata(pts, y[V], tgt, method="linear")
+        except Exception:                           # 点全部共线等退化情形：保留最近邻
+            v = np.full(len(tgt), np.nan)
         ok = np.isfinite(v)
         out[tgt[ok, 0], tgt[ok, 1]] = v[ok]
         return out
@@ -50,7 +59,7 @@ def fill(method, y, V, E):
     raise ValueError(method)
 
 
-def fill_temporal(yT, VT, t, E, base="nearest", sig_t=1.0):
+def fill_temporal(yT, VT, t, E, base="nearest", sig_t=1.0, fallback=np.nan):
     """多帧基线：目标帧 t 的云洞，用同一像素在其它帧的观测补。
 
     yT/VT 为 (T,P,P) 的 °C 场与可见掩码；只用观测，不碰真值。
@@ -62,7 +71,7 @@ def fill_temporal(yT, VT, t, E, base="nearest", sig_t=1.0):
     wn = (VT.astype(np.float64) * w[:, None, None])
     num = (np.where(VT, yT, 0.0) * wn).sum(0)
     den = wn.sum(0)
-    out = fill(base, yT[t], VT[t], E)                 # 兜底先铺满
+    out = fill(base, yT[t], VT[t], E, fallback)       # 兜底先铺满
     ok = den > 1e-8                                   # 至少有一帧看见
     filled = np.where(ok, num / np.maximum(den, 1e-8), out)
     # 完全没观测的像素仍用兜底值

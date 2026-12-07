@@ -1,5 +1,15 @@
 # AGENTS.md — 本项目长期开发约束
 
+## 当前版本入口（2026-12-07）
+
+- 工作目录以当前仓库 checkout 为准，数据缓存使用仓库根目录的 `cache/`。用户当次明确指定的目录与操作优先。
+- 当前已验证的主入口为 `train.py --stage llc --frames 12 --fusion --target last --center global`，使用 LLC 从头训练。
+- B 配置通过 `SST_SHARE_FEATURES=1` 启用全局 U-Net 特征注入，结构与运行命令见 README.md。
+- 12 帧按通道融合，目标为最后一帧。全局粗场辅助监督与局部 EDM 损失共同训练。
+- 当前 LLC 归一化由 train 分组统计，LLC 时间划分为逐月 8:1:1，窗口内全部帧属于同一分组。
+- 后文三阶段方案、旧部署路径与早期结构描述属于历史约定。当前架构和复现参数以此节、README.md 及实际代码为准。
+- 修改主入口时保留现有检查点兼容性，并针对数据泄漏、形状、梯度和正常调用路径进行对应验证。
+
 本文件是本仓库的常驻约束，任何新的会话/代理接手前必须先读它，再读 `README.md` 与
 `docs/implementation_plan.md`。与旧目录 `/data1/user/lz/SST_Diffusion/` 的约定不同之处，
 以本文件为准。

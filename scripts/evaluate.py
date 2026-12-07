@@ -144,7 +144,7 @@ def main():
     ap.add_argument("--patch", type=int, default=0, help="0 = 用 checkpoint 里的 patch")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--weights", choices=["model", "ema"], default="model",
-                    help="评估哪套权重；EMA 半衰期 500 kimg 在等效 batch 16 下 2 万步仍残留 64% 初始化，默认用 model")
+                    help="评估哪套权重；EMA 半衰期 500 kimg 在等效 batch 16 下 2 万步仍残留 64%% 初始化，默认用 model")
     ap.add_argument("--tag", default="")
     ap.add_argument("--split", choices=["val", "test", "train", "all"], default="val",
                     help="验证集取哪一段（按时间 8:1:1）。默认 val；all = 不切分，"
@@ -153,8 +153,10 @@ def main():
                     help="多帧窗口评估（Stage 2）；指标只算中间帧 t=T//2")
     ap.add_argument("--stage", default="",
                     help="覆盖 checkpoint 里的数据源（跨域评估，如 MUR 模型在 LLC 上）")
-    ap.add_argument("--baseline", choices=["none", "temporal", "linear"], default="none",
-                    help="在同一批 patch/掩码上附带算非学习基线（T>1 才有意义），做配对比较")
+    ap.add_argument("--baseline", nargs="+", choices=["none", "temporal", "linear"], default=["none"],
+                    help="在同一批 patch/掩码上附带算非学习基线，可多选（temporal 需 T>1），做配对比较")
+    ap.add_argument("--ratio", type=float, nargs=2, default=None,
+                    help="云洞缺失率区间；默认取 ckpt config 的 ratio（旧 ckpt 无此字段则 0.1 0.8）")
     ap.add_argument("--min-hole", type=int, default=0,
                     help="只统计面积 >= N 像素的云洞连通域（大面积缺失）；0 = 全部")
     ap.add_argument("--k", type=int, default=1,
@@ -169,40 +171,75 @@ def main():
     patch = a.patch or int(cfg.get("patch", 256))
     stage = a.stage or cfg.get("stage", "mur")
 
-    net, _ = build_model(img_resolution=patch, **({"cond_channels": 4} if cfg.get("global_ctx") else {}))
+    fusion = bool(cfg.get("fusion", False))
+    over = {"cond_channels": 4} if cfg.get("global_ctx") else {}
+    if fusion:
+        over = {"cond_channels": 2 * int(cfg["frames"]) + 2}
+    if (cfg.get("model") or {}).get("sigma_data") is not None:
+        over["sigma_data"] = float(cfg["model"]["sigma_data"])
+    net, _ = build_model(img_resolution=patch, **over)
+    if fusion:
+        from training.cond_edm import attach_coarse
+        attach_coarse(net, frames=int(cfg["frames"]), share_features=cfg.get("share_features",False))
+    # 按 config 挂上训练时的附加模块；之前评估多帧 ckpt 时没挂 adapter，strict=False 会把
+    # adapter 权重静默丢掉、只评空间骨干。现在挂完后严格核对键集合。
+    if cfg.get("temporal"):
+        from training.temporal import attach_temporal
+        attach_temporal(net, levels=tuple(cfg.get("temporal_levels") or ["32x32"]),
+                        causal=bool(cfg.get("temporal_causal", False)), verbose=False)
+    if cfg.get("global_branch"):
+        from training.global_attn import attach_global
+        attach_global(net, blocks=tuple(cfg.get("gattn_blocks") or ["dec.32x32_in0"]), verbose=False)
     sd = ck[a.weights] if a.weights in ck else ck["model"]
-    net.load_state_dict({**net.state_dict(), **sd}, strict=False)
+    miss = net.load_state_dict(sd, strict=False)
+    if miss.unexpected_keys or miss.missing_keys:
+        raise SystemExit(f"权重与网络结构不符：missing {miss.missing_keys[:5]}… "
+                         f"unexpected {miss.unexpected_keys[:5]}…")
     net = net.to(dev).eval()
     scale = cfg.get("norm_scale") or load_norm()[1]   # B1 起逐样本中心化需配套的 patch 内 std
     print(f"载入 {a.ckpt} @ step {ck.get('step')}，stage {stage}，patch {patch}，"
           f"{sum(p.numel() for p in net.parameters())/1e6:.1f}M", flush=True)
 
     center = cfg.get("center", "global")             # 旧 ckpt 无此字段 = 全局中心
+    target = cfg.get("target", "all")
+    gbr = bool(cfg.get("global_branch", False))
+    ratio = tuple(a.ratio) if a.ratio else tuple(cfg.get("ratio") or (0.1, 0.8))
     ds = SSTDataset(stage, patch=patch, frames=a.frames, length=10 ** 6, seed=VAL_SEED,
-                    center=center, scale=scale, split=a.split,
+                    center=center, scale=scale, split=a.split, ratio=ratio,
                     global_ctx=bool(cfg.get("global_ctx", False)),
                     gctx_gy=int((cfg.get("gctx") or [96, 72])[0]),
-                    gctx_gx=int((cfg.get("gctx") or [96, 72])[1]))
+                    gctx_gx=int((cfg.get("gctx") or [96, 72])[1]),
+                    target=target, min_vis=bool(cfg.get("min_vis", True)),
+                    global_in=gbr or fusion, fusion=fusion)
+    print(f"target {target}；缺失率 {ratio}；全局分支 {gbr}", flush=True)
     print(f"归一化中心 {center}；数据划分 {a.split}；T={a.frames}"
           + (f"（{ds.split_range[0][:10]} → {ds.split_range[1][:10]}，{len(ds.starts)} 个起点）"
              if a.split != "all" else "（不切分，历史可比但训练时见过）"), flush=True)
     make_cond = _load_make_cond()
     fill, fill_temporal = _load_baselines()
-    t0 = a.frames // 2                                # 多帧时只对中间帧算指标
+    t0 = a.frames - 1 if target == "last" else a.frames // 2   # last：只评被重建的最后一帧
     rows = []
 
-    for i in range(a.n):
+    ids_path = os.environ.get("SST_EVAL_IDS")
+    sample_ids = json.load(open(ids_path)) if ids_path else list(range(a.n))
+    a.n = len(sample_ids)
+    for i in sample_ids:
         batch = {k: (v[None] if torch.is_tensor(v) else v) for k, v in ds[i].items()}
         x, cond, L = (t.to(dev) for t in make_cond(batch))
-        mask_np = L[t0, 0].cpu().numpy() > 0.5
+        gkw = {} if not (gbr or fusion) else dict(Gx=batch["Gx"].to(dev), pos=batch["pos"].to(dev))
+        tn = 0 if fusion else t0                  # 网络张量里目标帧的下标（融合时只有 1 帧）
+        fr = 1 if fusion else a.frames            # 网络的 frames 参数
+        mask_np = L[tn, 0].cpu().numpy() > 0.5
         if a.min_hole > 0:                            # 只留大面积缺失（结构最难、插值最吃亏）
             lab, nl = ndi.label(mask_np)
             if nl:
                 sizes = np.bincount(lab.ravel())
                 keep = np.isin(lab, np.where(sizes >= a.min_hole)[0][1:])
                 mask_np = mask_np & keep
+        Vt, Et = batch["V"][0, t0, 0].numpy() > 0.5, batch["E"][0, t0, 0].numpy() > 0.5
+        vis_frac = float(Vt.sum() / max(Et.sum(), 1))  # 目标帧 patch 内可见率（用于分档）
         mu = float(batch["mu"])                       # 逐样本中心（global 时即全局常数）
-        gt_c = x[t0, 0].cpu().numpy() * scale + mu
+        gt_c = x[tn, 0].cpu().numpy() * scale + mu
 
         preds = {}
         if a.mode == "denoise":
@@ -211,7 +248,7 @@ def main():
             for s in SIGMAS:                       # 同一个噪声方向，只改幅度 → 可分层对比
                 sig = torch.full((x.shape[0],), s, device=dev)
                 with torch.no_grad():
-                    preds[s] = net(x + s * noise, sig, cond, frames=a.frames)
+                    preds[s] = net(x + s * noise, sig, cond, frames=fr, **gkw)
         else:
             with torch.no_grad():
                 kw = {}
@@ -222,29 +259,40 @@ def main():
                 kb = max(1, min(a.kbatch or K, K))       # K 路并行：每路独立种子，与串行逐位等价
                 for k0 in range(0, K, kb):
                     ks = list(range(k0, min(K, k0 + kb)))
+                    gk = {} if not (gbr or fusion) else dict(Gx=gkw["Gx"].repeat(len(ks), 1, 1, 1, 1),
+                                                 pos=gkw["pos"].repeat(len(ks), 1))
                     o = heun_sample(net, cond.repeat(len(ks), 1, 1, 1),
                                     (len(ks) * x.shape[0], *x.shape[1:]), steps=a.steps,
                                     seed=[1000 + i * 97 + kk for kk in ks],
                                     reinject=a.reinject, resample=a.resample,
-                                    frames=a.frames, **kw)
+                                    frames=fr, **gk, **kw,
+                                    **({"obs_ch": (a.frames - 1, 2 * a.frames - 1)} if fusion else {}))
                     acc = acc + o.view(len(ks), *x.shape).sum(0)
                 preds["sample"] = acc / K
 
-        if a.baseline != "none" and (a.frames > 1 or a.baseline == "linear"):
+        if fusion:
+            from training.global_branch import sample_to_patch
+            with torch.no_grad():
+                preds['coarse_only'] = sample_to_patch(net.coarse_net(gkw['Gx']), gkw['pos'].float(), patch)
+        for bname in a.baseline:
+            if bname == "none" or (bname == "temporal" and a.frames == 1):
+                continue
             # 配对基线：完全相同的 patch / 掩码 / 中心值，只是不用网络
-            yT = x[:, 0].cpu().numpy() * scale + mu
-            VT = cond[:, 1].cpu().numpy() > 0.5
-            ET = cond[:, 2].cpu().numpy() > 0.5
+            # 一律从数据集原始的逐帧张量取（融合模式下 cond 的通道排布不同）
+            yT = batch["x"][0, :, 0].numpy() * scale + mu
+            VT = batch["V"][0, :, 0].numpy() > 0.5
+            ET = batch["E"][0, :, 0].numpy() > 0.5
             yT = np.where(VT, yT, 0.0)                  # 显式屏蔽，杜绝真值泄漏
-            if a.baseline == "temporal":
-                pb = fill_temporal(yT, VT, t0, ET[t0], base="linear")
+            if bname == "temporal":
+                # target=last 时 t0 是最后一帧，窗口里只有过去帧——天然因果
+                pb = fill_temporal(yT, VT, t0, ET[t0], base="linear", fallback=mu)
             else:
-                pb = fill("linear", yT[t0], VT[t0], ET[t0])
-            preds[f"baseline_{a.baseline}"] = np.repeat(
-                ((pb - mu) / scale)[None, None], a.frames, axis=0)   # 存归一化单位，与网络输出一致
+                pb = fill("linear", yT[t0], VT[t0], ET[t0], fallback=mu)
+            preds[f"baseline_{bname}"] = np.repeat(
+                ((pb - mu) / scale)[None, None], fr, axis=0)   # 存归一化单位，与网络输出一致
 
         for key, p in preds.items():
-            pv = p[t0, 0]
+            pv = p[tn, 0]
             pc = (pv.cpu().numpy() if torch.is_tensor(pv) else np.asarray(pv)) * scale + mu
             m = calculate_metrics(pc, gt_c, mask_np)
             fq = dict(band_energy(pc, mask_np))
@@ -252,7 +300,7 @@ def main():
             fq.update({f"gt_{k}": v for k, v in {**band_energy(gt_c, mask_np),
                                                  **wavelet_bands(gt_c, mask_np)}.items()})
             fq.update(gradient_stats(pc, gt_c, mask_np))
-            rows.append(dict(sample=i, key=key, **m, **fq))
+            rows.append(dict(sample=i, key=key, vis=vis_frac, empty12=bool(batch["V"].sum()==0), **m, **fq))
 
     outdir = os.path.join(ROOT, "outputs", "reports", "eval")
     os.makedirs(outdir, exist_ok=True)
@@ -284,6 +332,20 @@ def main():
             md.append(f"| {name} | {f('num_pixels'):.0f} | {f('rmse'):.3f} | {f('mae'):.3f} | "
                       f"{f('vrmse'):.3f} | {f('mag_rel_err'):.3f} | {f('ang_err_deg'):.2f} | "
                       f"{f('hi'):.3f} | {f('gt_hi'):.3f} | {f('HH'):.4f} |")
+    if a.mode == "sample":
+        bins = [(0.0, 0.0, "=0"), (0.0, 0.1, "(0,10%]"), (0.1, 0.5, "(10,50%]"), (0.5, 1.01, ">50%")]
+        keys = sorted({r["key"] for r in rows}, key=lambda k: (str(k) != "sample", str(k)))
+        md += ["", "## 按目标帧 patch 可见率分档（RMSE °C，括号内为样本数）", "",
+               "| 方法 | " + " | ".join(b[2] for b in bins) + " |",
+               "|---|" + "---|" * len(bins)]
+        for k in keys:
+            cells = []
+            for lo, hi, _ in bins:
+                sel = [r for r in rows if r["key"] == k and
+                       ((r["vis"] == 0) if hi == 0 else (lo < r["vis"] <= hi))]
+                v = [r["rmse"] for r in sel if r["rmse"] == r["rmse"]]
+                cells.append(f"{np.mean(v):.3f} ({len(v)})" if v else "–")
+            md.append(f"| {'模型' if k == 'sample' else k} | " + " | ".join(cells) + " |")
     path = os.path.join(outdir, f"{tag}.md")
     open(path, "w").write("\n".join(md) + "\n")
     print("\n".join(md))
@@ -292,3 +354,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+    if sys.argv[-1] == "feature_pm12":
+        import runpy
+        runpy.run_path(os.path.join(os.environ["R"], "summarize.py"))

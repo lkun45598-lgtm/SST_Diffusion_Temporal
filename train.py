@@ -37,6 +37,7 @@ sys.path.insert(0, ROOT)
 from training.cond_edm import build_model, edm_loss
 from training.dataset import SSTDataset
 from training.temporal import attach_temporal
+from training.global_attn import attach_global
 
 
 class EMA:
@@ -61,11 +62,30 @@ class EMA:
         self.shadow = {k: v.float() for k, v in sd.items()}
 
 
+def enable_grad_ckpt(net):
+    """给 SongUNet 的每个 UNetBlock 的 forward 包梯度检查点（adapter/cross-attn 的 hook 在 forward 之外，不重算）。"""
+    import torch.utils.checkpoint as cp
+    n = 0
+    for part in ("enc", "dec"):
+        for m in getattr(net.model, part).values():
+            if hasattr(m, "affine"):
+                orig = m.forward
+                def wrapped(*args, _m=m, _f=orig, **kw):
+                    if not torch.is_grad_enabled():
+                        return _f(*args, **kw)
+                    return cp.checkpoint(_f, *args, use_reentrant=False, **kw)
+                m.forward = wrapped
+                n += 1
+    print(f"梯度检查点：{n} 个 UNetBlock", flush=True)
+
+
 def make_cond(b):
     """Dataset batch → (x, cond, L)，T 折进 batch 维（第一版 T=1）。
 
     cond 通道：x·V（观测值）、V（观测掩码）、E（海域），global_ctx 时再加 G（整场粗尺度场）。
     """
+    if "C" in b:                                           # 早期融合：只扩散第 T 帧
+        return b["x"][:, -1], b["C"][:, 0], b["L"][:, -1]
     x = b["x"].flatten(0, 1) if b["x"].dim() == 5 else b["x"]
     V = b["V"].flatten(0, 1) if b["V"].dim() == 5 else b["V"]
     E = b["E"].flatten(0, 1) if b["E"].dim() == 5 else b["E"]
@@ -143,12 +163,31 @@ def main():
                          "all = 全部帧（之前的实验，验证日期与训练重叠）")
     # 时序（Stage 2/3）
     ap.add_argument("--temporal", action="store_true", help="挂 Temporal Adapter（Stage 2/3）")
-    ap.add_argument("--temporal-levels", nargs="+", default=["32x32", "16x16"])
+    ap.add_argument("--temporal-levels", nargs="+", default=["32x32"],
+                    help="挂 adapter 的分辨率层；256 输入时可用 256x256/128x128/64x64/32x32"
+                         "（原默认值里的 16x16 不存在、一直被静默忽略，现在会直接报错）")
+    ap.add_argument("--temporal-causal", action="store_true",
+                    help="时间卷积只看过去帧（用前 T-1 帧重建第 T 帧时必须开）")
     ap.add_argument("--init-from", default="", help="只载入模型权重（Stage 1 → Stage 2/3），不载入优化器")
     ap.add_argument("--joint-ratio", type=float, default=0.2,
                     help="每步以该概率额外训练一个单帧 batch（图像-视频联合微调，防止遗忘空间先验）")
     ap.add_argument("--freeze-spatial-steps", type=int, default=0,
                     help="前 N 步只训练 adapter，冻结空间骨干；之后全部放开")
+    # 12 帧时空重建（2026-12-06，AGENTS.md §1-5/6/7）
+    ap.add_argument("--target", choices=["all", "last"], default="all",
+                    help="last = 只重建最后一帧（L 只在第 T 帧；过去帧云下不给真值）")
+    ap.add_argument("--no-min-vis", action="store_true", help="去掉 patch 可见像素门槛")
+    ap.add_argument("--global-branch", action="store_true",
+                    help="挂全局分支（整场低分辨率 → token）+ cross-attn 注入 SongUNet")
+    ap.add_argument("--gattn-blocks", nargs="+", default=["dec.32x32_in0"],
+                    help="cross-attn 挂在哪些 UNetBlock 之后（enc./dec. 前缀）")
+    ap.add_argument("--fusion", action="store_true",
+                    help="早期融合：T 帧观测/掩码拼成条件通道，只扩散第 T 帧；全局粗场网络 → 背景通道"
+                         "（隐含 --target last；与 --temporal/--global-branch 互斥）")
+    ap.add_argument("--aux-weight", type=float, default=1.0, help="全局粗场辅助 loss 权重")
+    ap.add_argument("--sigma-data", type=float, default=None, help="覆盖 model config 的 sigma_data")
+    ap.add_argument("--bf16", action="store_true", help="bf16 autocast（显存实测 12 帧 62→21 GiB 需配合 --grad-ckpt）")
+    ap.add_argument("--grad-ckpt", action="store_true", help="UNetBlock 梯度检查点")
     ap.add_argument("--local-rank", "--local_rank", dest="local_rank", type=int, default=-1,
                     help="torchrun 自动注入，手动运行不用管")
     a = ap.parse_args()
@@ -162,8 +201,17 @@ def main():
     torch.manual_seed(42 + rank)
     np.random.seed(42 + rank)
 
-    net, mcfg = build_model(a.model_config, img_resolution=a.patch,
-                            **({"cond_channels": 4} if a.global_ctx else {}))
+    share_features = os.environ.get("SST_SHARE_FEATURES", "0") == "1"
+    if share_features and not a.fusion:
+        raise ValueError("share_features requires fusion")
+    if a.fusion:
+        assert not (a.temporal or a.global_branch or a.global_ctx), "--fusion 与 temporal/global 互斥"
+        a.target = "last"
+    over = {}
+    if a.global_ctx: over["cond_channels"] = 4
+    if a.fusion: over["cond_channels"] = 2 * a.frames + 2          # y×T, V×T, E, 背景
+    if a.sigma_data is not None: over["sigma_data"] = a.sigma_data
+    net, mcfg = build_model(a.model_config, img_resolution=a.patch, **over)
     lr = a.lr if a.lr is not None else float(mcfg.get("lr", 1e-4))
     # 之前 baseline.yaml 的 P_mean/P_std 没传进 edm_loss（用的是函数默认值，数值恰好相同）
     p_mean = a.p_mean if a.p_mean is not None else float(mcfg.get("P_mean", -1.2))
@@ -171,15 +219,33 @@ def main():
     if a.init_from:
         ck0 = torch.load(a.init_from, map_location="cpu")
         sd = ck0["ema"] if "ema" in ck0 else ck0["model"]    # 优先用 EMA 权重作为微调起点
+        sd = dict(sd)
+        kc = "model.enc.256x256_conv.weight"
+        if a.fusion and kc in sd and sd[kc].shape != net.state_dict()[kc].shape:
+            # 旧单帧首层 [c_in·x, y·V, V, E] → 新 [c_in·x, y_1..y_T, V_1..V_T, E, 背景]：
+            # 映射到第 T 帧对应通道，其余零初始化 → 起步时等价于"只看第 T 帧"的单帧网络
+            w0, T = sd[kc], a.frames
+            w = torch.zeros_like(net.state_dict()[kc])
+            w[:, 0], w[:, T], w[:, 2 * T], w[:, 2 * T + 1] = w0[:, 0], w0[:, 1], w0[:, 2], w0[:, 3]
+            sd[kc] = w
+            print(f"首层卷积 {tuple(w0.shape)} → {tuple(w.shape)}：映射第 T 帧通道，其余置零", flush=True)
         miss = net.load_state_dict({**net.state_dict(), **sd}, strict=False)
         print(f"init from {a.init_from}（{'ema' if 'ema' in ck0 else 'model'}），missing {len(miss.missing_keys)}", flush=True)
     n_spatial = sum(p.numel() for p in net.parameters())
     if a.temporal:
-        attach_temporal(net, levels=tuple(a.temporal_levels))
+        attach_temporal(net, levels=tuple(a.temporal_levels), causal=a.temporal_causal)
+    if a.global_branch:
+        attach_global(net, blocks=tuple(a.gattn_blocks))
+    if a.fusion:
+        from training.cond_edm import attach_coarse
+        print(f"全局粗场网络 {attach_coarse(net, frames=a.frames, share_features=share_features)/1e6:.2f} M", flush=True)
     n_temporal = sum(p.numel() for p in net.parameters()) - n_spatial
+    if a.grad_ckpt:
+        enable_grad_ckpt(net)
     net = net.to(a.device).train()
-    spatial_params = [p for n, p in net.named_parameters() if ".temporal." not in n]
-    adapter_params = [p for n, p in net.named_parameters() if ".temporal." in n]
+    _new = (".temporal.", "global_branch.", ".global_attn.", "coarse_net.")
+    spatial_params = [p for n, p in net.named_parameters() if not any(k in n for k in _new)]
+    adapter_params = [p for n, p in net.named_parameters() if any(k in n for k in _new)]
     inner = net                      # 原始模块：EMA 与 checkpoint 都用它，避免 "module." 前缀
     if ddp:
         cuda = a.device.startswith("cuda")
@@ -203,18 +269,24 @@ def main():
                eff_batch=a.batch * a.accum * world, steps=a.steps, lr=lr, device=a.device,
                world_size=world, ddp=ddp,
                ratio=[a.ratio_min, a.ratio_max], model=mcfg,
-               temporal=a.temporal, temporal_levels=a.temporal_levels, joint_ratio=a.joint_ratio,
+               temporal=a.temporal, temporal_levels=a.temporal_levels,
+               temporal_causal=a.temporal_causal, joint_ratio=a.joint_ratio,
                freeze_spatial_steps=a.freeze_spatial_steps, init_from=a.init_from,
                center=a.center, norm_scale=a.norm_scale or None,
                ema_halflife_kimg=a.ema_halflife, P_mean=p_mean, P_std=p_std, split=a.split,
-               global_ctx=a.global_ctx, gctx=[a.gctx_gy, a.gctx_gx])
+               global_ctx=a.global_ctx, gctx=[a.gctx_gy, a.gctx_gx],
+               target=a.target, min_vis=not a.no_min_vis, global_branch=a.global_branch,
+               gattn_blocks=a.gattn_blocks, bf16=a.bf16, grad_ckpt=a.grad_ckpt,
+               fusion=a.fusion, aux_weight=a.aux_weight, share_features=share_features)
     if rank == 0:
         yaml.safe_dump(cfg, open(os.path.join(out, "config.yaml"), "w"), allow_unicode=True)
 
     ds = SSTDataset(a.stage, patch=a.patch, frames=a.frames, length=10 ** 6,
                     ratio=(a.ratio_min, a.ratio_max), seed=rank, center=a.center,
                     scale=a.norm_scale or None, split=a.split, global_ctx=a.global_ctx,
-                    gctx_gy=a.gctx_gy, gctx_gx=a.gctx_gx)
+                    gctx_gy=a.gctx_gy, gctx_gx=a.gctx_gx, target=a.target,
+                    min_vis=not a.no_min_vis, global_in=a.global_branch or a.fusion,
+                    fusion=a.fusion)
     if rank == 0 and a.split != "all":
         print(f"数据划分 {a.split}：{ds.split_range[0][:10]} → {ds.split_range[1][:10]}，"
               f"{len(ds.starts)} 个起点", flush=True)
@@ -241,6 +313,16 @@ def main():
         opt.load_state_dict(ck["opt"])
         ema.load_state_dict(ck["ema"]) if "ema" in ck else None
         step0 = ck.get("step", 0)
+        if a.fusion:
+            # Continue the deterministic per-rank patch sequence on resume.
+            offset = step0 * a.accum * a.batch
+            loader = torch.utils.data.DataLoader(
+                ds, batch_size=a.batch, sampler=range(offset, len(ds)),
+                num_workers=a.workers, drop_last=True,
+                persistent_workers=a.workers > 0)
+            # Resume checkpoints predate RNG state storage. Use a fresh stream.
+            torch.manual_seed(42 + rank + 1000003 * step0)
+            np.random.seed((42 + rank + 1000003 * step0) % (2**32))
         if rank == 0:
             print(f"resumed from {a.resume} @ step {step0}", flush=True)
 
@@ -255,7 +337,7 @@ def main():
             f"batch {a.batch}x{a.accum}x{world}卡 lr {lr} 参数量 {(n_spatial+n_temporal)/1e6:.1f}M "
             f"（空间 {n_spatial/1e6:.1f}M + 时序 {n_temporal/1e6:.2f}M）joint_ratio {a.joint_ratio}")
 
-    t0, step, run, n_img = time.time(), step0, [], 0
+    t0, step, run, n_img, aux_run = time.time(), step0, [], 0, []
     it = iter(loader)
 
     def set_freeze(freeze):
@@ -300,9 +382,19 @@ def main():
             except StopIteration:
                 it = iter(loader); b = next(it)
             x, cond, L = (t.to(a.device, non_blocking=True) for t in make_cond(b))
+            gkw = ({} if not (a.global_branch or a.fusion) else
+                   dict(Gx=b["Gx"].to(a.device, non_blocking=True),
+                        pos=b["pos"].to(a.device, non_blocking=True)))
             last = i == a.accum - 1
-            with (contextlib.nullcontext() if last else sync_ctx()):
-                loss, sig = edm_loss(net, x, cond, L, P_mean=p_mean, P_std=p_std, frames=a.frames)
+            with (contextlib.nullcontext() if last else sync_ctx()), \
+                    torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16):
+                loss, sig = edm_loss(net, x, cond, L, P_mean=p_mean, P_std=p_std,
+                                     frames=1 if a.fusion else a.frames, **gkw)
+                if a.fusion:
+                    gt, gm = b["Gt"].to(a.device), b["Gm"].to(a.device)
+                    aux = (((inner.last_coarse.float() - gt) ** 2) * gm).sum() / gm.sum().clamp(min=1)
+                    aux_run.append(float(aux))
+                    loss = loss + a.aux_weight * aux
                 (loss / a.accum).backward()
             bl += float(loss) / a.accum
         torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
@@ -319,7 +411,8 @@ def main():
                 m = float(np.mean(run[-a.log_every:]))
             mem = (f" mem {torch.cuda.max_memory_allocated()/2**30:.1f}GiB"
                    if torch.cuda.is_available() else "")
-            logline(f"step {step}/{a.steps} loss {m:.4f} σ̄ {float(sig.mean()):.2f} "
+            ax = f" aux {np.mean(aux_run[-a.log_every * a.accum:]):.4f}" if aux_run else ""
+            logline(f"step {step}/{a.steps} loss {m:.4f}{ax} σ̄ {float(sig.mean()):.2f} "
                     f"{(el/(step-step0))*1000:.0f} ms/step{mem}")
         if (step % a.save_every == 0 or step == a.steps) and rank == 0:
             ck = dict(model=inner.state_dict(), opt=opt.state_dict(), ema=ema.state_dict(),

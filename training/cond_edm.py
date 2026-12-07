@@ -33,6 +33,23 @@ def _load_edm_networks():
 
 
 SongUNet = _load_edm_networks().SongUNet
+from .global_branch import GlobalCoarseNet, sample_to_patch   # noqa: E402
+
+
+def attach_coarse(net, frames=12, gin_shape=(88, 120), share_features=False):
+    """早期融合版：挂全局粗场网络。build_model 时 cond_channels 须已包含背景通道（2T+1+1）。"""
+    net.coarse_net = GlobalCoarseNet(frames=frames, gin_shape=gin_shape)
+    if share_features:
+        block = net.model.dec['32x32_in0']
+        net.context_projection = nn.Conv2d(net.coarse_net.out.in_channels, block.out_channels, 1)
+        nn.init.zeros_(net.context_projection.weight)
+        nn.init.zeros_(net.context_projection.bias)
+        def add_context(module, inputs, output):
+            features, position = net._context
+            local_context = sample_to_patch(features, position.float(), output.shape[-1])
+            return output + net.context_projection(local_context).to(output.dtype)
+        block.register_forward_hook(add_context)
+    return sum(p.numel() for p in net.coarse_net.parameters())
 
 
 class CondEDMPrecond(nn.Module):
@@ -52,25 +69,57 @@ class CondEDMPrecond(nn.Module):
                               in_channels=img_channels + cond_channels,
                               out_channels=img_channels, label_dim=0, **model_kwargs)
 
-    def forward(self, x, sigma, cond, frames=1):
-        """frames>1 时 x/cond 的形状是 (B·T, ·, H, W)，时间维由 TemporalAdapter 自己还原。"""
+    def forward(self, x, sigma, cond, frames=1, Gx=None, pos=None):
+        """frames>1 时 x/cond 的形状是 (B·T, ·, H, W)，时间维由 TemporalAdapter 自己还原。
+
+        Gx (B,T,3,gy,gx) / pos (B,4)：全局分支输入与 patch 位置（挂了 global_branch 时必须给）。
+        未挂全局分支时两者必须为 None，行为与之前逐位一致。
+        """
         x = x.to(torch.float32)
         sigma = sigma.to(torch.float32).reshape(-1, 1, 1, 1)
         ctx = getattr(self, "temporal_ctx", None)
         if ctx is not None:
             assert x.shape[0] % frames == 0, f"batch {x.shape[0]} 不能被 frames={frames} 整除"
             ctx.set(x.shape[0] // frames, frames)
+        cnet = getattr(self, "coarse_net", None)
+        if cnet is not None:                    # 早期融合：全局粗场 → 背景条件通道
+            assert Gx is not None and pos is not None, "挂了 coarse_net，必须传 Gx 与 pos"
+            if hasattr(self, "context_projection"):
+                coarse, features = cnet(Gx, return_features=True)
+                self._context = features, pos
+            else:
+                coarse = cnet(Gx)                                    # (B,1,gy,gx)
+            self.last_coarse = coarse                            # 供训练的辅助 loss 读取
+            bg = sample_to_patch(coarse, pos.to(torch.float32), x.shape[-1])
+            cond = torch.cat([cond, bg.to(cond.dtype)], dim=1)
+        gctx = getattr(self, "global_ctx", None)
+        if gctx is not None:
+            assert Gx is not None and pos is not None, "挂了全局分支，必须传 Gx 与 pos"
+            B = x.shape[0] // frames
+            assert Gx.shape[0] == B and Gx.shape[1] == frames, \
+                f"Gx {tuple(Gx.shape)} 与 B={B}, T={frames} 不符"
+            g = self.global_branch(Gx)
+            gctx.set(g["tokens"], g["cov"], pos.to(torch.float32), B, frames)
+        elif cnet is None:
+            assert Gx is None and pos is None, "未挂全局分支却传了 Gx/pos"
         sd = self.sigma_data
         c_skip = sd ** 2 / (sigma ** 2 + sd ** 2)
         c_out = sigma * sd / (sigma ** 2 + sd ** 2).sqrt()
         c_in = 1 / (sd ** 2 + sigma ** 2).sqrt()
         c_noise = sigma.log() / 4
         inp = torch.cat([c_in * x, cond], dim=1)
-        F_x = self.model(inp, c_noise.flatten(), class_labels=None)
+        try:
+            F_x = self.model(inp, c_noise.flatten(), class_labels=None)
+        finally:
+            if hasattr(self, "context_projection"):
+                self._context = None
+            if gctx is not None:
+                gctx.clear()                    # 不让上一次的 token 残留到下一次前向
         return c_skip * x + c_out * F_x.to(torch.float32)
 
 
-def edm_loss(net, x, cond, region, P_mean=-1.2, P_std=1.2, sigma_data=None, frames=1):
+def edm_loss(net, x, cond, region, P_mean=-1.2, P_std=1.2, sigma_data=None, frames=1,
+             Gx=None, pos=None):
     """EDM 加权 MSE，只在 region=1 的位置计损。返回 (loss, sigma)。
 
     weight 公式与 vendor/edm/training/loss.py::EDMLoss 完全相同。
@@ -83,7 +132,7 @@ def edm_loss(net, x, cond, region, P_mean=-1.2, P_std=1.2, sigma_data=None, fram
     sigma = (rnd * P_std + P_mean).exp().repeat_interleave(frames, dim=0)
     weight = (sigma ** 2 + sd ** 2) / (sigma * sd) ** 2
     n = torch.randn_like(x) * sigma
-    D = net(x + n, sigma, cond, frames=frames)
+    D = net(x + n, sigma, cond, frames=frames, **({} if Gx is None else dict(Gx=Gx, pos=pos)))
     err = ((D - x) ** 2) * region
     denom = region.sum().clamp(min=1.0)
     return (weight * err).sum() / denom, sigma
@@ -91,7 +140,8 @@ def edm_loss(net, x, cond, region, P_mean=-1.2, P_std=1.2, sigma_data=None, fram
 
 @torch.no_grad()
 def heun_sample(net, cond, shape, steps=32, sigma_min=None, sigma_max=None, rho=7.0,
-                seed=0, init=None, x_clamp=None, reinject=False, resample=1, frames=1):
+                seed=0, init=None, x_clamp=None, reinject=False, resample=1, frames=1,
+                Gx=None, pos=None, obs_ch=(0, 1)):
     """Heun 采样（EDM generate.py 的确定性版本，公式未改），条件每步复用。
 
     两个可选开关，默认全关，此时与 EDM 原版逐位一致：
@@ -121,21 +171,23 @@ def heun_sample(net, cond, shape, steps=32, sigma_min=None, sigma_max=None, rho=
 
     if reinject:
         # cond = cat([x·V, V, E])：前两通道就是归一化观测与观测掩码
-        y_obs, V = cond[:, 0:1], cond[:, 1:2]
+        # obs_ch = (观测值通道, 观测掩码通道)；早期融合时是第 T 帧的 (T-1, 2T-1)
+        y_obs, V = cond[:, obs_ch[0]:obs_ch[0] + 1], cond[:, obs_ch[1]:obs_ch[1] + 1]
 
         def _reinj(z, sig):
             return z * (1 - V) + (y_obs + sig * _randn(z.shape)) * V
 
         x = _reinj(x, t_steps[0])
 
+    gkw = {} if Gx is None else dict(Gx=Gx, pos=pos)
     for i in range(len(t_steps) - 1):
         t_cur, t_next = t_steps[i], t_steps[i + 1]
         for u in range(resample):
-            denoised = net(x, t_cur.expand(shape[0]), cond, frames=frames)
+            denoised = net(x, t_cur.expand(shape[0]), cond, frames=frames, **gkw)
             d_cur = (x - denoised) / t_cur
             x_next = x + (t_next - t_cur) * d_cur
             if t_next > 0:
-                denoised = net(x_next, t_next.expand(shape[0]), cond, frames=frames)
+                denoised = net(x_next, t_next.expand(shape[0]), cond, frames=frames, **gkw)
                 d_prime = (x_next - denoised) / t_next
                 x_next = x + (t_next - t_cur) * 0.5 * (d_cur + d_prime)
             x_next = x_next.clamp(*x_clamp) if x_clamp else x_next
