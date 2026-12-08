@@ -34,8 +34,16 @@
 2. 保留条件扩散框架，不使用无条件扩散替代。
 3. Pixel-space EDM，不用 VAE/latent diffusion。
 4. 不得预设"高频一定能恢复"；任何关于频率的结论必须有 Step 4 诊断数字支撑。
-5. 三阶段：Stage 1 MUR 单帧预训练 → Stage 2 LLC 11 帧时空（Temporal Adapter）→
-   Stage 3 JAXA 11 帧真实卫星自监督适配（云洞形状取自真实 JAXA 缺失掩码）。
+5. 训练方案（用户 2026-12-06 改定，取代原三阶段）：**LLC 12 帧时空单阶段训练**——
+   连续 12 小时 LLC，每帧盖连续 12 小时的真实 JAXA 缺失掩码，**只重建第 12 帧**的云洞
+   （第 12 帧本身有部分观测，前 11 帧只作条件；因果，不看未来帧）。不做 JAXA 自监督微调，
+   训练后直接在**真实 JAXA** 上评估迁移效果。可用 MUR 单帧模型（b1）初始化空间骨干。
+   原三阶段（MUR 单帧 → LLC 时空 → JAXA 自监督）的实验与 checkpoint 保留作对照。
+6. 结构：EDM + SongUNet 局部分支（256 patch × 12 帧，因果 Temporal Adapter）+
+   低分辨率整场全局分支，经 Cross-Attention 注入 SongUNet 中间层（理由：patch 内看不到
+   绝对量级与大尺度结构；整场直接训练单帧已需 51 GiB，12 帧放不下）。
+7. 归一化：减**全局** mu、除全局 scale，保留绝对温度（2026-12-06 起；不再用
+   `center=visible` 减 patch 可见均值）。
 
 ## 2. 数据事实（2026-12-04 核实，改动前先复核）
 
@@ -58,7 +66,10 @@
 
 - 主框架：`vendor/edm`，commit `008a4e5316c8e3bfe61a62f874bddba254295afb`。
 - 原则：在 EDM 上增量修改，不重写 preconditioning / loss weighting / sampler。
-  不整包并入外部训练框架，不引入 3D U-Net、Transformer、GAN、Cross-Attention（第一版）。
+  不整包并入外部训练框架，不引入 3D U-Net、GAN。
+- **允许** Transformer / Cross-Attention（用户 2026-12-06 放开），但只用于全局分支→局部分支
+  的信息注入；新增模块必须零初始化输出，保证初始化时与原 SongUNet 逐位一致。
+- 不改 `vendor/edm` 源码；新增结构用 forward hook / 包装挂上（同 Temporal Adapter）。
 
 ## 4. 工程纪律
 
@@ -86,3 +97,13 @@ dpi ≥ 200。样式统一走本项目 `training/plotstyle.py`（未建前先照
 Step0 环境 → Step1 数据清单 → Step2 Dataset → Step3 条件 EDM Baseline →
 Step4 频率诊断 → Step5 频率模块 A/B/C → Step6 Temporal Adapter → Step7 三阶段训练 →
 Step8 参数调试 → Step9 正式实验。每步完成后向用户汇报并等确认。
+
+2026-12-06 起改为 12 帧时空单阶段，推进顺序：
+T1 因果 Temporal Adapter（已完成）→ T2 Dataset（只第 12 帧计损、全局低分辨率输入、
+全局归一化、去掉 MIN_VIS 门槛）→ T3 全局分支 → T4 Cross-Attention 注入 →
+T5 训练脚本（bf16 + 梯度检查点）→ T6 显存实测 + 500 步试跑 → T7 正式训练 →
+T8 评估（LLC 与真实 JAXA，必须与时间基线配对）。每步过 Check 才进下一步。
+
+**每一步代码都必须验证正确**（用户 2026-12-06 强调）：改前说明原因，改后做对应 Check
+（形状、初始化恒等、因果性、防泄漏、梯度有限、损失有限），新旧默认行为逐位对比，
+Check 不过不进下一步。

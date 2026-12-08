@@ -172,6 +172,7 @@ def main():
     stage = a.stage or cfg.get("stage", "mur")
 
     fusion = bool(cfg.get("fusion", False))
+    residual = bool(cfg.get("residual", False))
     over = {"cond_channels": 4} if cfg.get("global_ctx") else {}
     if fusion:
         over = {"cond_channels": 2 * int(cfg["frames"]) + 2}
@@ -242,6 +243,11 @@ def main():
         gt_c = x[tn, 0].cpu().numpy() * scale + mu
 
         preds = {}
+        base = None
+        if residual:                       # 残差参数化：网络状态是 r = x - c，重建值 x = c + r
+            from training.cond_edm import residual_base
+            with torch.no_grad():
+                base = residual_base(net, gkw["Gx"], gkw["pos"], patch)
         if a.mode == "denoise":
             g = torch.Generator(device=dev).manual_seed(1000 + i)
             noise = torch.randn(x.shape, generator=g, device=dev)
@@ -266,9 +272,14 @@ def main():
                                     seed=[1000 + i * 97 + kk for kk in ks],
                                     reinject=a.reinject, resample=a.resample,
                                     frames=fr, **gk, **kw,
-                                    **({"obs_ch": (a.frames - 1, 2 * a.frames - 1)} if fusion else {}))
+                                    **({"obs_ch": (a.frames - 1, 2 * a.frames - 1)} if fusion else {}),
+                                    **({"reinject_base": base.repeat(len(ks), 1, 1, 1)}
+                                       if residual else {}))
                     acc = acc + o.view(len(ks), *x.shape).sum(0)
                 preds["sample"] = acc / K
+
+        if residual:                       # 残差参数化：网络输出 r，重建值 x = c + r
+            preds = {k: v + base for k, v in preds.items()}
 
         if fusion:
             from training.global_branch import sample_to_patch

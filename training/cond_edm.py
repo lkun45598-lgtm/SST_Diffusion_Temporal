@@ -36,6 +36,15 @@ SongUNet = _load_edm_networks().SongUNet
 from .global_branch import GlobalCoarseNet, sample_to_patch   # noqa: E402
 
 
+def residual_base(net, Gx, pos, patch):
+    """残差参数化的基线 c：冻结的全局粗场网络输出，双线性采样到 patch，已 detach。
+
+    x = c + r。c 只由观测（Gx）决定，不含目标帧云下真值；训练和推理必须用同一个 c。
+    """
+    coarse = net.coarse_net(Gx)
+    return sample_to_patch(coarse, pos.float(), patch).detach()
+
+
 def attach_coarse(net, frames=12, gin_shape=(88, 120), share_features=False):
     """早期融合版：挂全局粗场网络。build_model 时 cond_channels 须已包含背景通道（2T+1+1）。"""
     net.coarse_net = GlobalCoarseNet(frames=frames, gin_shape=gin_shape)
@@ -90,7 +99,8 @@ class CondEDMPrecond(nn.Module):
             else:
                 coarse = cnet(Gx)                                    # (B,1,gy,gx)
             self.last_coarse = coarse                            # 供训练的辅助 loss 读取
-            bg = sample_to_patch(coarse, pos.to(torch.float32), x.shape[-1])
+            bg_src = coarse.detach() if getattr(self, "detach_base", False) else coarse
+            bg = sample_to_patch(bg_src, pos.to(torch.float32), x.shape[-1])
             cond = torch.cat([cond, bg.to(cond.dtype)], dim=1)
         gctx = getattr(self, "global_ctx", None)
         if gctx is not None:
@@ -141,7 +151,7 @@ def edm_loss(net, x, cond, region, P_mean=-1.2, P_std=1.2, sigma_data=None, fram
 @torch.no_grad()
 def heun_sample(net, cond, shape, steps=32, sigma_min=None, sigma_max=None, rho=7.0,
                 seed=0, init=None, x_clamp=None, reinject=False, resample=1, frames=1,
-                Gx=None, pos=None, obs_ch=(0, 1)):
+                Gx=None, pos=None, obs_ch=(0, 1), reinject_base=None):
     """Heun 采样（EDM generate.py 的确定性版本，公式未改），条件每步复用。
 
     两个可选开关，默认全关，此时与 EDM 原版逐位一致：
@@ -173,6 +183,8 @@ def heun_sample(net, cond, shape, steps=32, sigma_min=None, sigma_max=None, rho=
         # cond = cat([x·V, V, E])：前两通道就是归一化观测与观测掩码
         # obs_ch = (观测值通道, 观测掩码通道)；早期融合时是第 T 帧的 (T-1, 2T-1)
         y_obs, V = cond[:, obs_ch[0]:obs_ch[0] + 1], cond[:, obs_ch[1]:obs_ch[1] + 1]
+        if reinject_base is not None:      # 残差模式：状态是 r，观测须换成 y - c
+            y_obs = y_obs - reinject_base
 
         def _reinj(z, sig):
             return z * (1 - V) + (y_obs + sig * _randn(z.shape)) * V

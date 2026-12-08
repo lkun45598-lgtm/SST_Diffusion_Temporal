@@ -185,6 +185,11 @@ def main():
                     help="早期融合：T 帧观测/掩码拼成条件通道，只扩散第 T 帧；全局粗场网络 → 背景通道"
                          "（隐含 --target last；与 --temporal/--global-branch 互斥）")
     ap.add_argument("--aux-weight", type=float, default=1.0, help="全局粗场辅助 loss 权重")
+    ap.add_argument("--residual", action="store_true",
+                    help="残差参数化：扩散学 r = x - c（c 由粗场网络给出，需 --fusion）。"
+                         "默认联合从头训练，粗场靠辅助 loss 学；c 对扩散 detach")
+    ap.add_argument("--residual-frozen-base", action="store_true",
+                    help="配合 --residual：冻结从 --init-from 载入的粗场，只训扩散（热启动调参用）")
     ap.add_argument("--sigma-data", type=float, default=None, help="覆盖 model config 的 sigma_data")
     ap.add_argument("--bf16", action="store_true", help="bf16 autocast（显存实测 12 帧 62→21 GiB 需配合 --grad-ckpt）")
     ap.add_argument("--grad-ckpt", action="store_true", help="UNetBlock 梯度检查点")
@@ -239,6 +244,37 @@ def main():
     if a.fusion:
         from training.cond_edm import attach_coarse
         print(f"全局粗场网络 {attach_coarse(net, frames=a.frames, share_features=share_features)/1e6:.2f} M", flush=True)
+    if a.residual:
+        if not a.fusion:
+            raise SystemExit("--residual 需要 --fusion：基线 c 由粗场网络提供")
+        net.detach_base = True                   # 条件里的背景通道也不给扩散 loss 传梯度
+        if not a.residual_frozen_base:
+            print(f"残差参数化（联合训练）：粗场随辅助 loss 一起学，c 对扩散 detach，"
+                  f"sigma_data {net.sigma_data:.3f}", flush=True)
+    if a.residual_frozen_base:
+        if not a.residual:
+            raise SystemExit("--residual-frozen-base 需要 --residual")
+        if not a.init_from and not a.resume:
+            raise SystemExit("冻结基线需要 --init-from：否则 c 是随机场")
+        # attach_coarse 在 init_from 之后执行，上面的加载拿不到 coarse_net.*；这里补载
+        ck_r = torch.load(a.init_from or a.resume, map_location="cpu")
+        sd_r = ck_r.get("ema") or ck_r["model"]
+        keys = {k: v for k, v in sd_r.items() if k.startswith("coarse_net.")}
+        want = {k for k in net.state_dict() if k.startswith("coarse_net.")}
+        if set(keys) != want:
+            raise SystemExit(f"粗场权重不全：缺少 {sorted(want - set(keys))[:3]}…，"
+                             f"多出 {sorted(set(keys) - want)[:3]}…")
+        if share_features:                       # 特征注入投影同样在 attach_coarse 里新建，需补载（不冻结）
+            proj = {k: v for k, v in sd_r.items() if k.startswith("context_projection.")}
+            if len(proj) != 2:
+                raise SystemExit("share_features 打开但 checkpoint 中没有 context_projection 权重")
+            keys.update(proj)
+        net.load_state_dict(keys, strict=False)
+        for p in net.coarse_net.parameters():
+            p.requires_grad_(False)
+        net.coarse_net.eval()
+        print(f"残差参数化：粗场 {len(keys)} 个张量已从 {os.path.basename(a.init_from)} 载入并冻结，"
+              f"扩散目标 x - c, sigma_data {net.sigma_data:.3f}", flush=True)
     n_temporal = sum(p.numel() for p in net.parameters()) - n_spatial
     if a.grad_ckpt:
         enable_grad_ckpt(net)
@@ -277,7 +313,8 @@ def main():
                global_ctx=a.global_ctx, gctx=[a.gctx_gy, a.gctx_gx],
                target=a.target, min_vis=not a.no_min_vis, global_branch=a.global_branch,
                gattn_blocks=a.gattn_blocks, bf16=a.bf16, grad_ckpt=a.grad_ckpt,
-               fusion=a.fusion, aux_weight=a.aux_weight, share_features=share_features)
+               fusion=a.fusion, aux_weight=a.aux_weight, share_features=share_features,
+               residual=a.residual)
     if rank == 0:
         yaml.safe_dump(cfg, open(os.path.join(out, "config.yaml"), "w"), allow_unicode=True)
 
@@ -385,12 +422,17 @@ def main():
             gkw = ({} if not (a.global_branch or a.fusion) else
                    dict(Gx=b["Gx"].to(a.device, non_blocking=True),
                         pos=b["pos"].to(a.device, non_blocking=True)))
+            if a.residual:
+                # 目标换成残差 r = x - c；c 只由观测决定且已 detach，梯度不经过粗场
+                from training.cond_edm import residual_base
+                with torch.no_grad():
+                    x = x - residual_base(inner, gkw["Gx"], gkw["pos"], x.shape[-1])
             last = i == a.accum - 1
             with (contextlib.nullcontext() if last else sync_ctx()), \
                     torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16):
                 loss, sig = edm_loss(net, x, cond, L, P_mean=p_mean, P_std=p_std,
                                      frames=1 if a.fusion else a.frames, **gkw)
-                if a.fusion:
+                if a.fusion and not a.residual_frozen_base:
                     gt, gm = b["Gt"].to(a.device), b["Gm"].to(a.device)
                     aux = (((inner.last_coarse.float() - gt) ** 2) * gm).sum() / gm.sum().clamp(min=1)
                     aux_run.append(float(aux))
