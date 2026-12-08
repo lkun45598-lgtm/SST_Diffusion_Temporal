@@ -52,9 +52,14 @@
 | NSCS (ROMS/COAWST) | `/data/NSCS_ocean_data` | 静态网格 `NSCS_expandgrdV3.nc` + `dyn/coawst_avg_*.nc` 10592 个逐日文件 |
 | MUR | `/data/sst_data/sst_missing_value_imputation/Jaxa_Vaild/mur_sst` | `raw/YYYYMM/DD/*.nc` 全球 0.01°，逐日 |
 | LL C4320 | `.../mitgcm_llc4320_sst/south_china_sea_north/layer_XX` | 90 层，**只用表层 `layer_01`（depth 0.5 m）** |
-| JAXA L3 | `/data/sst_data/sst_missing_value_imputation/jaxa_data/jaxa_extract_L3` | 逐小时 0.02°，111–118°E / 15–24°N，451×351 |
+| JAXA L3（**训练实际使用**） | `/data/sst_data/.../jaxa_data/jaxa_raw_data_L2` | 全球 Himawari-8 AHI L3C 逐小时 0.02°，201507–202502，单时次约 38 MB；按模型域裁 104–123°E / 15–29°N |
+| JAXA extract（子盒，**非训练网格**） | `/data/sst_data/.../jaxa_data/jaxa_extract_L3` | 451×351，111–118°E / 15–24°N，逐小时；只是从全球数据切出的一小块，别当成模型区域 |
+| FY-3D MWRI 微波 | `/data/sst_data/.../Jaxa_Vaild/fy3d_sst/raw` | MWRI L2 SST，全球 0.25°（720×1440），**201904–202512**；升/降轨各一次过境；int16×0.01=K，缺测 −9999；带 `Data Quality`、`Solar_Flare` 标记。云下可穿（非降水云） |
+| FY-3E MERSI 红外 | `/data/sst_data/.../Jaxa_Vaild/fy3e_sst` | **红外**（不是微波）1 km 条带 L2 SST，**仅 202312**；`cut/*.npz` 已裁 15–24°N / 111–118°E，只覆盖模型域中部约 1/4 |
 
-- 区域：一律裁到 **NSCS 区域**（用户 2026-12-04 指定），不做全球训练。
+- 区域：**模型网格 104–123°E / 15–29°N（951×701，0.02°）**，见 `training/grids.py`；
+  一律裁到这个范围，不做全球训练。`AGENTS.md` 旧版把 111–118°E / 15–24°N 写成区域，
+  那是 `jaxa_extract_L3` 的盒子，不是模型域。
 - 单位：NSCS `temp` 为 **°C**（units=Celsius）；LLC `theta` 为 °C；MUR `analysed_sst`
   为 K（需 −273.15）；JAXA `sea_surface_temperature` 为 K。统一转 °C 后再归一化。
 - 归一化：`x_norm = (x_K − mu) / scale`，mu/scale **保存到 configs**，三阶段沿用同一
@@ -83,6 +88,10 @@
 6. **未点明 GPU 不训练**（本机 8×4090 多人共用，先 `nvidia-smi`）。
 7. 只用 `/home/lz/miniconda3/envs/pytorch/bin/python` 跑训练/数据脚本。
 8. 根分区曾满，重定向输出到 `/data1`，不要把大日志写进 `/tmp` 或家目录。
+9. **推理结果必须落盘，不许只留在内存里出图**（用户 2026-12-08 明确要求）：整场推理的
+   真值/观测/各方法预测/掩码一律写进 `outputs/reports/full_llc*/full_case<id>.npz`
+   + 同名 `.json` 指标；patch 推理走 `scripts/infer_cache.py` 的 key 缓存。重出图用
+   `--replot` 读 npz，禁止为了换版式再跑一遍采样。
 
 ## 5. 绘图规范
 
@@ -91,6 +100,18 @@
 最近邻、北向上、真实经纬度 extent、两行粗体标题、右侧竖直共用 colorbar、
 dpi ≥ 200。样式统一走本项目 `training/plotstyle.py`（未建前先照抄旧仓库
 `SST_Diffusion/code/plotstyle.py`）。
+
+两条硬约束（2026-12-09 补，都踩过）：
+
+1. **纬度方向**：`plotstyle.draw()` 内部固定 `origin='upper'`，传进去的数组
+   **行 0 必须是北**（本项目 LLC/JAXA 网格 `LAT` 由 29°N 递减，天然满足）。任何新数据源
+   （MW_OI、FY-3D 等，源文件多是南→北递增）**必须先把纬度翻成北→南再调 `draw()`**，
+   否则整幅图静默上下翻转；块平均/`searchsorted` 这类需要递增坐标的计算可以在南→北上做，
+   但出图前一定要翻回来。
+2. **出图路径**：一律走 `plotstyle.fig_path(run, kind, stem)`，落到
+   `outputs/reports/figures/<实验目录名>/<图类型>/<类>_case<id>_<YYYYMMDD>_k<K>.png`。
+   数组数据（npz/npy）不进 `figures/`；不允许再把成品图和 `.npy` 平铺在
+   `figures/` 根目录，也不允许手填 `--tag` 决定目录。
 
 ## 6. 阶段推进顺序（未过 Check 不进下一步）
 

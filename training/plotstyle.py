@@ -8,6 +8,7 @@ SST_Data_Imputation/Data_Imputation/visualization/paper_figs/style.py 的工程�
 
 Land tan, missing/cloud gray, RdYlBu_r, north-up, nearest, 真实经纬度 extent。
 """
+import os
 import numpy as np, matplotlib
 matplotlib.use('Agg')
 import matplotlib as mpl
@@ -63,6 +64,22 @@ def apply_paper_style(small=True):
     })
     if small:
         FS.update(title=11, label=10, tick=9, cbar_label=10, cbar_tick=9, annot=9)
+
+
+FIG_ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "outputs", "reports", "figures")
+
+
+def fig_path(run, kind, stem):
+    """统一出图路径：figures/<实验目录名>/<图类型>/<stem>.png。
+
+    run  = checkpoint 所在实验目录名（图跟着模型走，换模型自然分目录）
+    kind = timeline / patches / full
+    数组数据不进 figures/，留在对应的 full_llc* / eval 结果目录。
+    """
+    d = os.path.join(FIG_ROOT, run, kind)
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, stem + ".png")
 
 
 def save_fig(fig, out_path, also_pdf=False):
