@@ -120,3 +120,18 @@ python scripts/check_dataset_t12.py --ref /path/to/prechange_defaults.npz
 | 时空插值 | 2.784 | 0.813 |
 
 这些结果使用 LLC 标签和真实 JAXA 缺失形态。粗场在上述两组的平均 RMSE 更低，细结构恢复的判断还需结合误差、梯度和空间尺度诊断。有限样本和参数预算内选出的检查点，其泛化效果仍需扩大验证。
+
+
+## 2026-12-10 LLC full-SST unconditional prior
+
+User authorized an independent full-SST EDM + SongUNet + TemporalAdapter training path. Latest temporal setting is 12 frames at 2-hour spacing, [t-22h,t], patch 256. Entry train_uncond.py, config configs/model/uncond_edm.yaml. GPU authorization on port 2202 is physical 0,5,6,7. E_prior and train-only normalization are in outputs/reports/20261210_uncond24/data_12x2h. Initial tests use per-GPU batch 1 and accumulation 4. Queue scripts/run_uncond_queue.py runs two bootstrap steps, resumes to 100 smoke steps, checks saved EMA generation, then continues to cumulative 5000 steps. Validation selects the checkpoint. This dated experiment is authorized alongside the previous conditional baseline.
+
+
+### 2026-12-10 latest temporal and batch setting
+
+Final user setting supersedes the earlier 12-frame memory experiment: 24 hourly frames, patch 256, per-GPU batch 1, accumulation 3, effective batch 12 on physical GPU 0,5,6,7 (port 2202). CPU activation offload is enabled after a measured OOM without offload. Data manifest outputs/reports/20261210_uncond24/data_24x1h/manifest.json. Experiment outputs/experiments/20261210_llc_uncond24_b12. Current temporal structure has 12 convolutional adapters at 32x32, total parameters 62990593. STeP-inspired multiscale upgrades remain under discussion.
+
+
+### 2026-12-10 soft-lockup fix and current computation path
+
+Kernel traces tied the recent training processes to NVIDIA DMA/IOMMU unmapping during process exit. Bulk pinned-memory activation offloading has been removed from the queues. Current computation uses --frame-chunk 4 and gradient checkpointing on spatial UNetBlocks, then concatenates all 24 frames before temporal modules. DataLoader pin_memory is false. CPU output/gradient equivalence checks and a 2-step GPU5 run with clean process exit passed. The repaired four-GPU run uses outputs/experiments/20261210_llc_uncond24_multiscale_b12_framechunk, config configs/model/uncond_edm_multiscale.yaml, 24 frames, per-GPU batch 1, accumulation 3, effective batch 12. Its queue status is outputs/reports/20261210_uncond24/multiscale_fixed_queue_status.json. Each queue phase checks for new kernel soft-lockup alerts before proceeding. Earlier CPU-offload measurements are historical.

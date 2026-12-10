@@ -1,0 +1,29 @@
+# 校准版：sigma_data 取 patch 内尺度（manifest 实测 ~0.27），而不是旧的 1.0。
+# 与 uncond_edm_multiscale.yaml 的差别只有这三项尺度参数，结构完全一致。
+frames: 24
+temporal:
+  kind: multiscale
+  levels: [64x64, 32x32]
+  attention_levels: [32x32]
+stride_hours: 1
+patch: 256
+model_channels: 128
+channel_mult: [1, 2, 2, 2]
+num_blocks: 4
+attn_resolutions: [32]
+dropout: 0.10
+embedding_type: positional
+channel_mult_noise: 1
+encoder_type: standard
+decoder_type: standard
+resample_filter: [1, 1]
+# 旧值：P_mean -1.2, P_std 1.2, sigma_min 0.002, sigma_max 80（sigma_data=1.0 时）
+# 新值按 sigma_data≈0.3 等比缩放：σ=0.6·sigma_data 对应 P_mean=log(0.18)≈-1.7
+P_mean: -1.7
+P_std: 1.0
+sigma_min: 0.001
+sigma_max: 24.0
+lr: 0.0001
+batch: 1
+accum: 3
+ema_halflife_kseq: 10.0

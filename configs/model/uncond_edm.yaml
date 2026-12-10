@@ -1,0 +1,19 @@
+frames: 24
+stride_hours: 1
+patch: 256
+model_channels: 128
+channel_mult: [1, 2, 2, 2]
+num_blocks: 4
+attn_resolutions: [32]
+dropout: 0.10
+embedding_type: positional
+channel_mult_noise: 1
+encoder_type: standard
+decoder_type: standard
+resample_filter: [1, 1]
+P_mean: -1.2
+P_std: 1.2
+lr: 0.0001
+batch: 1
+accum: 3
+ema_halflife_kseq: 10.0

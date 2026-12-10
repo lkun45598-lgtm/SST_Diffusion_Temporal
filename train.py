@@ -85,7 +85,10 @@ def make_cond(b):
     cond 通道：x·V（观测值）、V（观测掩码）、E（海域），global_ctx 时再加 G（整场粗尺度场）。
     """
     if "C" in b:                                           # 早期融合：只扩散第 T 帧
-        return b["x"][:, -1], b["C"][:, 0], b["L"][:, -1]
+        cond = b["C"][:, 0]
+        if "P" in b:                                       # 静态地理通道（depth/dist/slope）
+            cond = torch.cat([cond, b["P"][:, 0]], dim=1)
+        return b["x"][:, -1], cond, b["L"][:, -1]
     x = b["x"].flatten(0, 1) if b["x"].dim() == 5 else b["x"]
     V = b["V"].flatten(0, 1) if b["V"].dim() == 5 else b["V"]
     E = b["E"].flatten(0, 1) if b["E"].dim() == 5 else b["E"]
@@ -146,6 +149,8 @@ def main():
     ap.add_argument("--ratio-max", type=float, default=0.8)
     ap.add_argument("--global-ctx", action="store_true",
                     help="加第 4 个条件通道：整场（只在可见像素上算的）粗尺度场")
+    ap.add_argument("--static-geo", action="store_true",
+                    help="静态地理通道 depth/dist/slope（云洞里唯一的非观测信息）")
     ap.add_argument("--gctx-gy", type=int, default=96)
     ap.add_argument("--gctx-gx", type=int, default=72)
     ap.add_argument("--center", choices=["global", "visible"], default="visible",
@@ -185,6 +190,9 @@ def main():
                     help="早期融合：T 帧观测/掩码拼成条件通道，只扩散第 T 帧；全局粗场网络 → 背景通道"
                          "（隐含 --target last；与 --temporal/--global-branch 互斥）")
     ap.add_argument("--aux-weight", type=float, default=1.0, help="全局粗场辅助 loss 权重")
+    ap.add_argument("--grad-weight", type=float, default=0.0,
+                    help="去噪估计的有限差分梯度匹配项权重（0=关，逐位等于旧行为）。"
+                         "用于直接惩罚「去噪场局部梯度比真值平」，见 edm_loss 文档")
     ap.add_argument("--residual", action="store_true",
                     help="残差参数化：扩散学 r = x - c（c 由粗场网络给出，需 --fusion）。"
                          "默认联合从头训练，粗场靠辅助 loss 学；c 对扩散 detach")
@@ -215,6 +223,9 @@ def main():
     over = {}
     if a.global_ctx: over["cond_channels"] = 4
     if a.fusion: over["cond_channels"] = 2 * a.frames + 2          # y×T, V×T, E, 背景
+    if a.static_geo:                                                # depth/dist/slope
+        over["cond_channels"] = over.get("cond_channels", 3) + 3    # 无 fusion 时默认 3，不能直接下标
+
     if a.sigma_data is not None: over["sigma_data"] = a.sigma_data
     net, mcfg = build_model(a.model_config, img_resolution=a.patch, **over)
     lr = a.lr if a.lr is not None else float(mcfg.get("lr", 1e-4))
@@ -226,7 +237,17 @@ def main():
         sd = ck0["ema"] if "ema" in ck0 else ck0["model"]    # 优先用 EMA 权重作为微调起点
         sd = dict(sd)
         kc = "model.enc.256x256_conv.weight"
-        if a.fusion and kc in sd and sd[kc].shape != net.state_dict()[kc].shape:
+        n_new = net.state_dict()[kc].shape[1] if kc in net.state_dict() else None
+        n_old = sd[kc].shape[1] if kc in sd else None
+        # 只有两条明确的映射规则可以放行形状变化，其他一律报错。
+        # 之前写成 "n_old != 4" 就把任何 4 通道旧 ckpt 都放行，若同时没开 --fusion，
+        # 下面的迁移分支不进，最后 strict=False 静默丢掉首层卷积，训练从残缺权重起步。
+        mapped = (n_old == 4 and a.fusion) or (a.static_geo and n_new == n_old + 3)
+        if kc in sd and n_old != n_new and not mapped:
+            raise SystemExit(f"首层卷积形状不匹配且无对应映射规则：ckpt {n_old} → 模型 {n_new}"
+                             "（4 通道单帧起点需要 --fusion；加地形通道需要 --static-geo）")
+        if a.fusion and kc in sd and sd[kc].shape != net.state_dict()[kc].shape \
+                and n_old == 4:
             # 旧单帧首层 [c_in·x, y·V, V, E] → 新 [c_in·x, y_1..y_T, V_1..V_T, E, 背景]：
             # 映射到第 T 帧对应通道，其余零初始化 → 起步时等价于"只看第 T 帧"的单帧网络
             w0, T = sd[kc], a.frames
@@ -234,6 +255,16 @@ def main():
             w[:, 0], w[:, T], w[:, 2 * T], w[:, 2 * T + 1] = w0[:, 0], w0[:, 1], w0[:, 2], w0[:, 3]
             sd[kc] = w
             print(f"首层卷积 {tuple(w0.shape)} → {tuple(w.shape)}：映射第 T 帧通道，其余置零", flush=True)
+        elif a.static_geo and kc in sd and n_new == n_old + 3:
+            # 旧 [x(1), C(2T+1), bg(1)] → 新 [x(1), C(2T+1), P(3), bg(1)]
+            # 新增的地形通道零初始化 → 起步时与旧模型逐位一致（见 scripts/check_static_geo.py C2）
+            w0 = sd[kc]
+            w = torch.zeros_like(net.state_dict()[kc])
+            nC = 2 * a.frames + 1
+            w[:, :1 + nC] = w0[:, :1 + nC]        # x + 观测/掩码/海域
+            w[:, -1] = w0[:, -1]                  # 背景通道始终在最后
+            sd[kc] = w
+            print(f"首层卷积 {tuple(w0.shape)} → {tuple(w.shape)}：新增 3 个地形通道零初始化", flush=True)
         miss = net.load_state_dict({**net.state_dict(), **sd}, strict=False)
         print(f"init from {a.init_from}（{'ema' if 'ema' in ck0 else 'model'}），missing {len(miss.missing_keys)}", flush=True)
     n_spatial = sum(p.numel() for p in net.parameters())
@@ -314,7 +345,7 @@ def main():
                target=a.target, min_vis=not a.no_min_vis, global_branch=a.global_branch,
                gattn_blocks=a.gattn_blocks, bf16=a.bf16, grad_ckpt=a.grad_ckpt,
                fusion=a.fusion, aux_weight=a.aux_weight, share_features=share_features,
-               residual=a.residual)
+               residual=a.residual, grad_weight=a.grad_weight, static_geo=a.static_geo)
     if rank == 0:
         yaml.safe_dump(cfg, open(os.path.join(out, "config.yaml"), "w"), allow_unicode=True)
 
@@ -323,7 +354,7 @@ def main():
                     scale=a.norm_scale or None, split=a.split, global_ctx=a.global_ctx,
                     gctx_gy=a.gctx_gy, gctx_gx=a.gctx_gx, target=a.target,
                     min_vis=not a.no_min_vis, global_in=a.global_branch or a.fusion,
-                    fusion=a.fusion)
+                    fusion=a.fusion, static_geo=a.static_geo)
     if rank == 0 and a.split != "all":
         print(f"数据划分 {a.split}：{ds.split_range[0][:10]} → {ds.split_range[1][:10]}，"
               f"{len(ds.starts)} 个起点", flush=True)
@@ -336,7 +367,7 @@ def main():
         ds1 = SSTDataset(a.stage, patch=a.patch, frames=1, length=10 ** 6,
                          ratio=(a.ratio_min, a.ratio_max), seed=12345 + rank, center=a.center,
                          scale=a.norm_scale or None, split=a.split, global_ctx=a.global_ctx,
-                         gctx_gy=a.gctx_gy, gctx_gx=a.gctx_gx)
+                         gctx_gy=a.gctx_gy, gctx_gx=a.gctx_gx, static_geo=a.static_geo)
         img_loader = torch.utils.data.DataLoader(ds1, batch_size=a.batch * a.frames, shuffle=False,
                                                  num_workers=max(a.workers // 2, 0), drop_last=True,
                                                  persistent_workers=a.workers > 1)
@@ -409,7 +440,8 @@ def main():
                 img_it = iter(img_loader); b1 = next(img_it)
             x1, c1, L1 = (t.to(a.device, non_blocking=True) for t in make_cond(b1))
             with sync_ctx():
-                l1, _ = edm_loss(net, x1, c1, L1, P_mean=p_mean, P_std=p_std, frames=1)
+                l1, _ = edm_loss(net, x1, c1, L1, P_mean=p_mean, P_std=p_std, frames=1,
+                                 grad_weight=a.grad_weight)
                 l1.backward()
             n_img += 1
         bl = 0.0
@@ -431,7 +463,8 @@ def main():
             with (contextlib.nullcontext() if last else sync_ctx()), \
                     torch.autocast("cuda", dtype=torch.bfloat16, enabled=a.bf16):
                 loss, sig = edm_loss(net, x, cond, L, P_mean=p_mean, P_std=p_std,
-                                     frames=1 if a.fusion else a.frames, **gkw)
+                                     frames=1 if a.fusion else a.frames,
+                                     grad_weight=a.grad_weight, **gkw)
                 if a.fusion and not a.residual_frozen_base:
                     gt, gm = b["Gt"].to(a.device), b["Gm"].to(a.device)
                     aux = (((inner.last_coarse.float() - gt) ** 2) * gm).sum() / gm.sum().clamp(min=1)

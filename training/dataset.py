@@ -121,7 +121,7 @@ class SSTDataset(torch.utils.data.Dataset):
     def __init__(self, source, patch=256, frames=1, length=10000, ratio=(0.1, 0.8), seed=0,
                  center="global", scale=None, split="all", global_ctx=False,
                  gctx_gy=96, gctx_gx=72, target="all", min_vis=True,
-                 global_in=False, gin_shape=(88, 120), fusion=False):
+                 global_in=False, gin_shape=(88, 120), fusion=False, static_geo=False):
         """center="global"：x_norm=(x-mu_全局)/scale（2026-12-05 之前的做法）；
         center="visible"：mu 换成本样本 V 内（整窗口所有帧）观测的均值；只用观测像素，不泄漏云洞真值。
         scale=None 用 norm.yaml 的全局 std；center="visible" 时应传入 patch 内 std 的 RMS，
@@ -167,6 +167,15 @@ class SSTDataset(torch.utils.data.Dataset):
         self.stats = np.fromfile(os.path.join(d, "stats.dat"), "f4")
         done = np.load(os.path.join(d, "done.npy"))
         self.ocean = np.load(os.path.join(ROOT, "cache", "target_mask.npz"))["ocean"]
+        # 静态地理通道（2026-12-09）：云洞里唯一的非观测信息。depth/dist/slope 各自归一化到
+        # O(1)，陆地恒为 0（与 E 掩码配合，网络能区分"浅海"与"陆地"）。
+        self.static_geo = bool(static_geo)
+        if self.static_geo:
+            g = np.load(os.path.join(ROOT, "cache", "static", "geo.npz"))
+            dep = np.clip(np.log1p(g["depth"]) / np.log1p(6000.0), 0.0, 1.0)
+            dis = np.clip(g["dist"] / 300.0, 0.0, 1.0)
+            slp = np.clip(np.log1p(g["slope"]) / np.log1p(280.0), 0.0, 1.0)
+            self.geo = np.stack([dep, dis, slp]).astype("f4")      # (3,H,W)
         ok = done.copy()
         if source == "jaxa":                                   # 有效观测比例太低的帧没有训练价值
             ok &= self.stats >= MIN_OBS * self.ocean.mean()
@@ -259,6 +268,8 @@ class SSTDataset(torch.utils.data.Dataset):
                                   torch.from_numpy(Ef)[-1:, 0]], 0)[None]   # (1,2T+1,P,P)
             gt, gm = self._coarse_truth(s)
             out["Gt"], out["Gm"] = torch.from_numpy(gt)[None], torch.from_numpy(gm)[None]
+        if self.static_geo:                       # 静态地理：不随时间变，单独一路返回
+            out["P"] = torch.from_numpy(self.geo[:, sl[0], sl[1]]).float()[None]   # (1,3,P,P)
         return out
 
     def _full_masks(self, s, j):

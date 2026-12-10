@@ -30,9 +30,19 @@ def main(args):
             and cfg.get('target') == 'last' and cfg.get('center') == 'global'):
         raise ValueError('Expected a 12-frame LLC fusion checkpoint with global normalization')
     step = int(checkpoint['step'])
+    # 地形静态通道：优先读 config（新 ckpt 会记录 static_geo），旧 ckpt 才回落按首层通道数推断。
+    first_conv = checkpoint['model']['model.enc.256x256_conv.weight']
+    cond_channels = int(first_conv.shape[1])
+    if cond_channels not in (27, 30):
+        raise ValueError(f'未知的条件通道数 {cond_channels}（期望 27 或 30）')
+    inferred = cond_channels == 30
+    static_geo = bool(cfg.get('static_geo', inferred))
+    if static_geo != inferred:
+        raise ValueError(f'config.static_geo={static_geo} 与首层通道数 {cond_channels} 不一致')
     ds = SSTDataset('llc', frames=12, patch=256, ratio=(0, 1), seed=20261205,
                     center='global', split=args.split, target='last', min_vis=False,
-                    global_in=True, fusion=True, scale=cfg.get('norm_scale'))
+                    global_in=True, fusion=True, scale=cfg.get('norm_scale'),
+                    static_geo=static_geo)
     full = {}
     original_masks = ds._full_masks
 
@@ -52,7 +62,7 @@ def main(args):
     # Observations alone enter both the local and global conditioning paths.
     observed = np.where(visible12, (truth12 - ds.mu) / ds.scale, 0).astype('f4')
     assert np.all(observed[~visible12] == 0)
-    net, _ = build_model(img_resolution=256, cond_channels=26,
+    net, _ = build_model(img_resolution=256, cond_channels=cond_channels - 1,
                          sigma_data=cfg['model']['sigma_data'])
     attach_coarse(net, frames=12, share_features=cfg['share_features'])
     net.load_state_dict(checkpoint['model'], strict=True)
@@ -75,9 +85,12 @@ def main(args):
         conditions, positions, seeds = [], [], []
         for number, (y, x) in enumerate(chunk):
             sl = (slice(y, y+256), slice(x, x+256))
-            cond = np.concatenate([observed[:, sl[0], sl[1]],
-                                   visible12[:, sl[0], sl[1]].astype('f4'),
-                                   valid12[-1:, sl[0], sl[1]].astype('f4')])
+            parts = [observed[:, sl[0], sl[1]],
+                     visible12[:, sl[0], sl[1]].astype('f4'),
+                     valid12[-1:, sl[0], sl[1]].astype('f4')]
+            if static_geo:          # 与 train.py::make_cond 同序：C 之后、背景粗场之前
+                parts.append(ds.geo[:, sl[0], sl[1]])
+            cond = np.concatenate(parts)
             # K 个固定样本取后验均值；K 越大采样方差越小，代价线性增长
             for sample_index in range(args.k):
                 conditions.append(cond)

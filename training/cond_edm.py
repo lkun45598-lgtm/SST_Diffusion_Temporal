@@ -129,12 +129,17 @@ class CondEDMPrecond(nn.Module):
 
 
 def edm_loss(net, x, cond, region, P_mean=-1.2, P_std=1.2, sigma_data=None, frames=1,
-             Gx=None, pos=None):
+             Gx=None, pos=None, grad_weight=0.0, grad_lags=(1, 2)):
     """EDM 加权 MSE，只在 region=1 的位置计损。返回 (loss, sigma)。
 
     weight 公式与 vendor/edm/training/loss.py::EDMLoss 完全相同。
     x 形状 (B·T, C, H, W)：一个视频的 T 帧共用同一个 σ（同一段信号、同一噪声等级），
     所以 σ 按 B 采样后沿时间维复制。
+
+    grad_weight>0 时额外加一项有限差分梯度匹配（同一 weight、同一 region）：
+        L_grad = weight · mean( (ΔD − Δx)² )，Δ 取 (h, v) 两个方向、lag∈grad_lags 的中心差。
+    目的是直接惩罚「去噪估计的局部梯度比真值平」——MSE 本身在数学上偏向平滑解
+    （见 docs/SESSION_HANDOFF_20261209_PM.md §1.7）。不改变主损失的定义与权重。
     """
     sd = getattr(net, "module", net).sigma_data if sigma_data is None else sigma_data   # DDP 不代理自定义属性
     B = x.shape[0] // frames
@@ -145,7 +150,26 @@ def edm_loss(net, x, cond, region, P_mean=-1.2, P_std=1.2, sigma_data=None, fram
     D = net(x + n, sigma, cond, frames=frames, **({} if Gx is None else dict(Gx=Gx, pos=pos)))
     err = ((D - x) ** 2) * region
     denom = region.sum().clamp(min=1.0)
-    return (weight * err).sum() / denom, sigma
+    loss = (weight * err).sum() / denom
+    if grad_weight > 0:
+        g_num, g_den = 0.0, region.new_zeros(())
+        for lag in grad_lags:
+            if x.shape[-1] <= lag or x.shape[-2] <= lag:
+                continue
+            for axis in (-1, -2):
+                sl_a = [slice(None)] * x.ndim
+                sl_b = [slice(None)] * x.ndim
+                sl_a[axis] = slice(0, x.shape[axis] - lag)
+                sl_b[axis] = slice(lag, x.shape[axis])
+                da, db = D[tuple(sl_a)], D[tuple(sl_b)]
+                xa, xb = x[tuple(sl_a)], x[tuple(sl_b)]
+                ra, rb = region[tuple(sl_a)], region[tuple(sl_b)]
+                m = ra * rb
+                d = ((db - da) - (xb - xa)) ** 2 * m
+                g_num = g_num + (weight * d).sum()
+                g_den = g_den + m.sum()
+        loss = loss + grad_weight * g_num / g_den.clamp(min=1.0)
+    return loss, sigma
 
 
 @torch.no_grad()

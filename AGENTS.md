@@ -10,6 +10,20 @@
 - 后文三阶段方案、旧部署路径与早期结构描述属于历史约定。当前架构和复现参数以此节、README.md 及实际代码为准。
 - 修改主入口时保留现有检查点兼容性，并针对数据泄漏、形状、梯度和正常调用路径进行对应验证。
 
+## 当前进展（2026-12-09 更新）
+
+- 基线为 45k 步残差模型 `outputs/experiments/20261208_0543_llc_full_b1_resjoint_pmm0.6`
+  （`--residual --sigma-data 0.22 --no-min-vis --ratio-min 0 --ratio-max 1 --p-mean -0.6`，
+  **必须 `SST_SHARE_FEATURES=1`**）。任何微调/对照必须逐项对齐基线 `config.yaml`，
+  漏一项（12-08 v1 队列漏了 share_features 等）会拆坏模型，v1 产物全部作废。
+- 已用数字否决的外部信息：RSS MW_OI 微波（观测误差 0.6 °C > 云洞内先验不确定度 0.2 °C）、
+  流场/平流补偿（SST 图案基本不平流）。不要再重复这两条。
+- 诊断定位的瓶颈：**12 帧全无观测区（>50 km）模型不如粗场**，以及 **LLC 真值比真实 JAXA 平滑约 3 倍**
+  （监督信号过平滑）。地形静态通道（`--static-geo`，`cache/static/geo.npz`）已接入，
+  配对消融 v2（`ft5k_ctrl_v2` vs `ft5k_geo_v2`）进行中，队列 `scripts/overnight_v2_20261209.sh`。
+- 基线比较一律限制在**共同子集**，并单列 `empty12` 与 >50 km 档；高频用结构函数/单样本，精度用 RMSE（K 平均），两者分开报。
+- 详见 `docs/SESSION_HANDOFF_20261209_PM.md`。
+
 本文件是本仓库的常驻约束，任何新的会话/代理接手前必须先读它，再读 `README.md` 与
 `docs/implementation_plan.md`。与旧目录 `/data1/user/lz/SST_Diffusion/` 的约定不同之处，
 以本文件为准。
@@ -36,7 +50,7 @@
 4. 不得预设"高频一定能恢复"；任何关于频率的结论必须有 Step 4 诊断数字支撑。
 5. 训练方案（用户 2026-12-06 改定，取代原三阶段）：**LLC 12 帧时空单阶段训练**——
    连续 12 小时 LLC，每帧盖连续 12 小时的真实 JAXA 缺失掩码，**只重建第 12 帧**的云洞
-   （第 12 帧本身有部分观测，前 11 帧只作条件；因果，不看未来帧）。不做 JAXA 自监督微调，
+   （第 12 帧本身有部分观测，前 11 帧只作条件；因果，不看未来帧）。不做云下自监督/伪标签；用户 2026-12-09 起允许用**真实观测像素**做标签的 JAXA 监督微调（云下仍禁止当标签），
    训练后直接在**真实 JAXA** 上评估迁移效果。可用 MUR 单帧模型（b1）初始化空间骨干。
    原三阶段（MUR 单帧 → LLC 时空 → JAXA 自监督）的实验与 checkpoint 保留作对照。
 6. 结构：EDM + SongUNet 局部分支（256 patch × 12 帧，因果 Temporal Adapter）+
@@ -128,3 +142,18 @@ T8 评估（LLC 与真实 JAXA，必须与时间基线配对）。每步过 Chec
 **每一步代码都必须验证正确**（用户 2026-12-06 强调）：改前说明原因，改后做对应 Check
 （形状、初始化恒等、因果性、防泄漏、梯度有限、损失有限），新旧默认行为逐位对比，
 Check 不过不进下一步。
+
+
+## 2026-12-10 LLC full-SST unconditional prior
+
+User authorized an independent full-SST EDM + SongUNet + TemporalAdapter training path. Latest temporal setting is 12 frames at 2-hour spacing, [t-22h,t], patch 256. Entry train_uncond.py, config configs/model/uncond_edm.yaml. GPU authorization on port 2202 is physical 0,5,6,7. E_prior and train-only normalization are in outputs/reports/20261210_uncond24/data_12x2h. Initial tests use per-GPU batch 1 and accumulation 4. Queue scripts/run_uncond_queue.py runs two bootstrap steps, resumes to 100 smoke steps, checks saved EMA generation, then continues to cumulative 5000 steps. Validation selects the checkpoint. This dated experiment is authorized alongside the previous conditional baseline.
+
+
+### 2026-12-10 latest temporal and batch setting
+
+Final user setting supersedes the earlier 12-frame memory experiment: 24 hourly frames, patch 256, per-GPU batch 1, accumulation 3, effective batch 12 on physical GPU 0,5,6,7 (port 2202). CPU activation offload is enabled after a measured OOM without offload. Data manifest outputs/reports/20261210_uncond24/data_24x1h/manifest.json. Experiment outputs/experiments/20261210_llc_uncond24_b12. Current temporal structure has 12 convolutional adapters at 32x32, total parameters 62990593. STeP-inspired multiscale upgrades remain under discussion.
+
+
+### 2026-12-10 soft-lockup fix and current computation path
+
+Kernel traces tied the recent training processes to NVIDIA DMA/IOMMU unmapping during process exit. Bulk pinned-memory activation offloading has been removed from the queues. Current computation uses --frame-chunk 4 and gradient checkpointing on spatial UNetBlocks, then concatenates all 24 frames before temporal modules. DataLoader pin_memory is false. CPU output/gradient equivalence checks and a 2-step GPU5 run with clean process exit passed. The repaired four-GPU run uses outputs/experiments/20261210_llc_uncond24_multiscale_b12_framechunk, config configs/model/uncond_edm_multiscale.yaml, 24 frames, per-GPU batch 1, accumulation 3, effective batch 12. Its queue status is outputs/reports/20261210_uncond24/multiscale_fixed_queue_status.json. Each queue phase checks for new kernel soft-lockup alerts before proceeding. Earlier CPU-offload measurements are historical.
