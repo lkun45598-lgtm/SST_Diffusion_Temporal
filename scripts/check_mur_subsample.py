@@ -34,7 +34,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from training import grids
 
-RAW = "/data/sst_data/sst_missing_value_imputation/Jaxa_Vaild/mur_sst/raw"
+RAW = os.path.join(os.environ.get("SST_DATA_ROOT", "/data/sst_data/sst_missing_value_imputation"), "Jaxa_Vaild/mur_sst/raw")
 K2C = 273.15
 SIG_NYQ, SIG_HALF = 0.7, 1.5          # 0.01° 像素单位，对应 25 与 12.5 c/deg
 

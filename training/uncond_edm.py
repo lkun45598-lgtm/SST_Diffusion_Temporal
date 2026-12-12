@@ -1,14 +1,22 @@
 """Full-field EDM on the fixed ocean subspace, with shared temporal adapters."""
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from .cond_edm import SongUNet
 from .temporal import attach_temporal
 
 
 class UncondEDMPrecond(nn.Module):
+    """整场扩散骨干。
+
+    doy=True 时把 day-of-year 的 sin/cos 作为两个空间常数通道拼进输入。选常数通道而不是
+    label 嵌入，是因为 label_dim 只接受标量，sin/cos 两维塞不进去；而 day-of-year 的
+    关键正是年界处 365→1 的不连续，必须用 sin/cos 表达。
+    """
+
     def __init__(self, sigma_data, img_resolution=256, sigma_min=0.002, sigma_max=80.0,
-                 **model_kwargs):
+                 doy=False, **model_kwargs):
         super().__init__()
         if sigma_data is None or sigma_data <= 0:
             raise ValueError('A positive measured sigma_data is required')
@@ -16,10 +24,13 @@ class UncondEDMPrecond(nn.Module):
             raise ValueError('Need 0 < sigma_min < sigma_max')
         self.sigma_data = float(sigma_data)
         self.sigma_min, self.sigma_max = float(sigma_min), float(sigma_max)
-        self.model = SongUNet(img_resolution=img_resolution, in_channels=2,
+        self.use_doy = bool(doy)
+        self.multiple = 2 ** (len(model_kwargs['channel_mult']) - 1)
+        self.model = SongUNet(img_resolution=img_resolution,
+                              in_channels=2 + (2 if self.use_doy else 0),
                               out_channels=1, label_dim=0, **model_kwargs)
 
-    def forward(self, x, sigma, E, frames=None):
+    def forward(self, x, sigma, E, frames=None, doy=None):
         frames = x.shape[1] if frames is None else frames
         if x.ndim != 5 or x.shape[1:3] != (frames,1) or E.shape != x.shape:
             raise ValueError('Expected matching [B,T,1,H,W] SST and domain tensors')
@@ -38,7 +49,24 @@ class UncondEDMPrecond(nn.Module):
         c_skip = sd**2 / denominator.square()
         c_out = sigma*sd / denominator
         inp = torch.cat([x/denominator,mask], dim=1)
+        if self.use_doy:
+            if doy is None:
+                raise ValueError('doy conditioning is enabled but doy was not provided')
+            d = torch.as_tensor(doy,device=x.device,dtype=torch.float32).reshape(-1)
+            if d.numel()==1:
+                d = d.expand(b)
+            if d.numel()!=b:
+                raise ValueError('Provide one day-of-year per sequence')
+            ang = d.repeat_interleave(t)*(6.283185307179586/365.25)
+            ch = torch.stack([ang.sin(),ang.cos()],dim=1)[:,:,None,None]
+            inp = torch.cat([inp,ch.expand(-1,-1,inp.shape[-2],inp.shape[-1])],dim=1)
+        h,w = inp.shape[-2:]
+        ph,pw = (-h)%self.multiple, (-w)%self.multiple
+        if ph or pw:
+            inp = F.pad(inp,(0,pw,0,ph))
         prediction = self.model(inp, sigma.log().flatten()/4, class_labels=None).float()
+        if ph or pw:
+            prediction = prediction[...,:h,:w]
         return ((c_skip*x+c_out*prediction)*mask).reshape(b,t,1,*x.shape[-2:])
 
 
@@ -47,14 +75,16 @@ def build_uncond_model(cfg, sigma_data, small=False):
                                   'dropout','embedding_type','channel_mult_noise','encoder_type',
                                   'decoder_type','resample_filter')}
     resolution = cfg['patch']
-    levels = ('32x32',)
+    # 整场（patch=704）时块名是 176x176/88x88，默认的 32x32 不存在，必须由配置指定。
+    levels = tuple(cfg.get('temporal_levels', ('32x32',)))
     if small:
         resolution = 16
         options.update(model_channels=16,channel_mult=[1,2],num_blocks=1,attn_resolutions=[],dropout=0)
         levels = ('8x8',)
     net = UncondEDMPrecond(sigma_data, img_resolution=resolution,
                            sigma_min=cfg.get('sigma_min', 0.002),
-                           sigma_max=cfg.get('sigma_max', 80.0), **options)
+                           sigma_max=cfg.get('sigma_max', 80.0),
+                           doy=cfg.get('doy', False), **options)
     if cfg.get('temporal', {}).get('kind') == 'multiscale':
         from .spatiotemporal import attach_spatiotemporal
         temporal = cfg['temporal']
@@ -66,8 +96,13 @@ def build_uncond_model(cfg, sigma_data, small=False):
     return net
 
 
-def uncond_edm_loss(net, x, E, P_mean=-1.2, P_std=1.2, sigma=None, noise=None):
-    """Return weighted SUM and count, so accumulation/DDP normalize globally."""
+def uncond_edm_loss(net, x, E, P_mean=-1.2, P_std=1.2, sigma=None, noise=None, doy=None,
+                    valid=None):
+    """Return weighted SUM and count, so accumulation/DDP normalize globally.
+
+    valid: 可选的损失掩码（与 x 同形）。E 仍是网络的海洋掩码输入；真实观测只有部分像素
+    有真值（JAXA 晴空），此时用 valid 替代 E 参与损失与计数，云下像素不产生梯度。
+    """
     b = x.shape[0]
     if sigma is None:
         sigma = (torch.randn(b,device=x.device)*P_std+P_mean).exp()
@@ -76,10 +111,13 @@ def uncond_edm_loss(net, x, E, P_mean=-1.2, P_std=1.2, sigma=None, noise=None):
     s = sigma.reshape(b,1,1,1,1)
     raw = getattr(net,'module',net)
     sd = raw.sigma_data
-    prediction = net(x+s*noise*E,sigma,E)
+    if getattr(raw,'use_doy',False) and doy is None:
+        raise ValueError('This model takes day-of-year conditioning; pass doy=')
+    prediction = net(x+s*noise*E,sigma,E,doy=doy) if getattr(raw,'use_doy',False) else net(x+s*noise*E,sigma,E)
     weight = (s.square()+sd**2)/(s*sd).square()
-    numerator = (weight*(prediction-x).square()*E).sum()
-    return numerator, E.sum(), sigma
+    w = E if valid is None else valid
+    numerator = (weight*(prediction-x).square()*w).sum()
+    return numerator, w.sum(), sigma
 
 
 def _bandpass(a, k):
@@ -130,7 +168,7 @@ def uncond_edm_loss_spectral(net, x, E, P_mean=-1.2, P_std=1.2, sigma=None, nois
     return numerator, count, sigma, spec
 
 
-def uncond_edm_loss_parts(net, x, E, sigma, noise=None):
+def uncond_edm_loss_parts(net, x, E, sigma, noise=None, doy=None):
     """EDM loss split into temporal-mean and temporal-deviation parts.
 
     Both parts are weighted sums over ocean pixels, so they normalise exactly
@@ -149,7 +187,8 @@ def uncond_edm_loss_parts(net, x, E, sigma, noise=None):
     s = sigma.reshape(b,1,1,1,1)
     raw = getattr(net,'module',net)
     sd = raw.sigma_data
-    prediction = net(x+s*noise*E,sigma,E)
+    prediction = (net(x+s*noise*E,sigma,E,doy=doy) if getattr(raw,'use_doy',False)
+                  else net(x+s*noise*E,sigma,E))
     weight = (s.square()+sd**2)/(s*sd).square()
     err = prediction-x
     total = (weight*err.square()*E).sum()

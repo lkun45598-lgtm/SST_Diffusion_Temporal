@@ -1,0 +1,42 @@
+# 整场距平先验的 tile 版本（Stage 1：单帧）。
+#
+# 为什么从整场改成 tile
+# --------------------
+# 参考 Monkman et al. 2026 (Earth Space Sci., 10.1029/2026EA005326) 的训练设置：
+# 512x512 km tile -> 128x128 @ 4 km，batch 80。整场 951x701 一个样本约 14.6 GiB，
+# A100 也只能到 batch 4-5，有效 batch 上不去，收敛极慢。改成 256 tile 后每卡 batch 8、
+# 有效 batch 32-64，同时推理端已有 TiledDenoiser(256, stride 128) 可合成整场。
+#
+# 目标场：LLC 距平 A = (SST - 年+半年谐波气候态) / 0.694 degC，std ~ 1（cache/llc_anom）。
+#
+# 与论文的差异（有意保留）
+# --------------------
+# - frames: 1（Stage 1 单帧预热）。Stage 2 用 --frames 24 --stride-hours 1 热启动，
+#   保留小时时序（论文用 12 h 是被 SWOT/ACSPO 观测节拍所限，且日变化是其明确失败项）。
+# - 归一化用逐像素谐波残差 std（论文用盆地 std），更精细。
+# - sigma_max 取 1.5 而非整场版的 5.0：数据已归一化到 std=1，噪声上限 5 会让大半训练
+#   步耗在信号被抹掉的端点（见 20261211 的 500 步实验，生成场 std 只有真值的 0.44）。
+frames: 1
+stride_hours: 1
+patch: 256
+full: false
+doy: false
+model_channels: 96
+channel_mult: [1, 2, 2, 2]
+num_blocks: 4
+attn_resolutions: [32]      # 256 -> 最粗层 32x32
+dropout: 0.13
+embedding_type: positional
+channel_mult_noise: 1
+encoder_type: standard
+decoder_type: standard
+resample_filter: [1, 1]
+temporal_levels: ['32x32']
+P_mean: -0.8                # 论文噪声区间约 [0.09, 1]，对应更低的中心
+P_std: 1.0
+sigma_min: 0.001
+sigma_max: 1.5
+lr: 0.0002                  # 论文 2e-4 + warmup
+batch: 32
+accum: 1
+ema_halflife_kseq: 300.0    # kimg（有效 batch 128 时约 2.3k 步）

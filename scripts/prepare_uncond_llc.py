@@ -25,7 +25,7 @@ def main():
     parser.add_argument('--stride', type=int, default=1)
     args = parser.parse_args()
     out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=False)
+    out.mkdir(parents=True, exist_ok=True)   # 允许覆盖：输出仅 domain.npz/norm.yaml/manifest.json，均可重算
     cache = ROOT / 'cache' / 'llc'
     index = json.loads((cache / 'index.json').read_text())
     times = np.array([row['time'] for row in index], dtype='datetime64[s]')
@@ -112,7 +112,8 @@ def main():
                 source='mu/scale from all valid LLC train frames on E_prior (population std); '
                        'sigma_data = median normalized std inside 256 patches (EDM scale)')
     (out / 'norm.yaml').write_text(yaml.safe_dump(norm))
-    old = np.load(ROOT / 'cache' / 'target_mask.npz')['ocean'].astype(bool)
+    old_p = ROOT / 'cache' / 'target_mask.npz'
+    old = np.load(old_p)['ocean'].astype(bool) if old_p.exists() else None  # 仅用于新旧掩码差异统计
     gaps = np.flatnonzero(np.diff(times) != np.timedelta64(1, 'h'))
     report = dict(cache=str(cache.resolve()), shape=list(grids.SHAPE), frames=len(times),
                   sequence_frames=args.frames, stride_hours=args.stride,
@@ -120,7 +121,8 @@ def main():
                   geometric_pixels=int(geometric.sum()), ocean_pixels=int(ocean.sum()),
                   always_invalid_geometric=int((geometric & (counts == 0)).sum()),
                   intermittent_pixels=int((ocean & (counts < completed.sum())).sum()),
-                  removed_from_old=int((old & ~ocean).sum()), added_to_old=int((ocean & ~old).sum()),
+                  removed_from_old=int((old & ~ocean).sum()) if old is not None else None,
+                  added_to_old=int((ocean & ~old).sum()) if old is not None else None,
                   invalid_frames=int((~valid).sum()), completed_frames=int(completed.sum()),
                   gaps=[dict(before=str(times[i]), after=str(times[i+1])) for i in gaps],
                   norm=norm, train_pixels=pixels,

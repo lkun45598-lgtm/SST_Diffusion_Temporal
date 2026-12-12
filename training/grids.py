@@ -44,10 +44,10 @@ LLC_I = (2486, 3418)      # 932 列
 CACHE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cache")
 LLC_W_FILE = os.path.join(CACHE, "llc_face5_regrid.npz")
 
-LLC_GRID_NC = ("/data/sst_data/sst_missing_value_imputation/Jaxa_Vaild/"
-               "mitgcm_llc4320_sst/global_top/geo/LLC4320_surface_grid.nc")
-LLC_MASK_NC = ("/data/sst_data/sst_missing_value_imputation/Jaxa_Vaild/"
-               "mitgcm_llc4320_sst/global_top/geo/LLC4320_surface_wet_mask.nc")
+# 源数据根目录：默认本地路径；远端（如 10.16.46.215）用 SST_DATA_ROOT 覆盖。
+SST_ROOT = os.environ.get("SST_DATA_ROOT", "/data/sst_data/sst_missing_value_imputation")
+LLC_GRID_NC = os.path.join(SST_ROOT, "Jaxa_Vaild/mitgcm_llc4320_sst/global_top/geo/LLC4320_surface_grid.nc")
+LLC_MASK_NC = os.path.join(SST_ROOT, "Jaxa_Vaild/mitgcm_llc4320_sst/global_top/geo/LLC4320_surface_wet_mask.nc")
 
 
 def latlon():

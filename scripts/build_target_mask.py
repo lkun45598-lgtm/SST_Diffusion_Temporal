@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from training import grids, sstdata, plotstyle as ps
 import matplotlib.pyplot as plt
 
-S = "/data/sst_data/sst_missing_value_imputation"
+S = os.environ.get("SST_DATA_ROOT", "/data/sst_data/sst_missing_value_imputation")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "outputs", "reports", "alignment")
 

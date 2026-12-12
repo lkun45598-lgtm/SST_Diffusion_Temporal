@@ -1,0 +1,26 @@
+# 整场无条件先验（单帧）：951x701 补到 704x952，C=96，最粗层 88x119 全局注意力。
+# 显存依据：scripts/mem_probe.py 实测 960x704/C=96/batch1/梯度检查点 ≈ 15 GB reserved。
+frames: 1
+stride_hours: 1
+patch: 704            # 仅作 img_resolution；整场模式下数据不裁剪
+full: true
+doy: true             # day-of-year 的 sin/cos 常数通道，解决 96% 由季节贡献的域平均
+model_channels: 96
+channel_mult: [1, 2, 2, 2]
+num_blocks: 4
+attn_resolutions: [88]
+dropout: 0.10
+embedding_type: positional
+channel_mult_noise: 1
+encoder_type: standard
+decoder_type: standard
+resample_filter: [1, 1]
+temporal_levels: ['88x88']   # 单帧时 adapter 走早退，挂最粗层仅为提供 temporal_ctx
+P_mean: -0.5   # 按 sigma_data=1.0 换算：旧 patch 模型 -1.7 对应 sigma_data 单位下的 -0.48
+P_std: 1.0
+sigma_min: 0.001
+sigma_max: 24.0
+lr: 0.0001
+batch: 1
+accum: 6
+ema_halflife_kseq: 10.0

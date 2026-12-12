@@ -14,6 +14,7 @@ import yaml
 
 from train import EMA, enable_grad_ckpt
 from training.uncond_dataset import LLCUnconditionalDataset
+from training.jaxa_anom_dataset import JAXAAnomalyDataset
 from training.uncond_edm import (build_uncond_model, uncond_edm_loss,
                                  uncond_edm_loss_parts, uncond_edm_loss_spectral)
 
@@ -52,6 +53,7 @@ def main():
     p.add_argument('--val-sigmas',default='0.05,0.15,0.45,1.5,5.0',
                    help='验证用的固定 sigma 网格，逗号分隔；loss 取各 sigma 平均')
     p.add_argument('--frames',type=int,help='覆盖 config 的帧数（单帧预热用 1）')
+    p.add_argument('--dataset',default='llc',choices=['llc','jaxa'],help='微调时用 jaxa')
     p.add_argument('--val-n',type=int,default=64,
                    help='验证集抽取的固定 patch 数（val 共有 690 个合法窗口，8 个不足以选 best）')
     # 谱损失：惩罚各带通尺度上"预测/真值"的能量比偏离 1。0 表示纯 EDM（与旧实验一致）。
@@ -141,8 +143,9 @@ def main():
         torch.set_rng_state(state['torch'])
         if device.type == 'cuda':
             torch.cuda.set_rng_state(state['cuda'],device)
-    data = LLCUnconditionalDataset(a.manifest,patch=cfg['patch'],length=a.steps*a.accum*a.batch,
-                                  seed=a.seed,rank=rank,frames=frames)
+    DS = JAXAAnomalyDataset if a.dataset=='jaxa' else LLCUnconditionalDataset
+    data = DS(a.manifest,patch=cfg['patch'],length=a.steps*a.accum*a.batch,
+                                  seed=a.seed,rank=rank,frames=frames,full=cfg.get('full',False))
     sampler = range(offset*a.accum*a.batch,len(data))
     loader = torch.utils.data.DataLoader(data,batch_size=a.batch,sampler=sampler,
                 num_workers=a.workers,pin_memory=False,
@@ -150,8 +153,8 @@ def main():
     iterator = iter(loader)
     # val 共 690 个合法窗口，抽 a.val_n 个固定 patch（seed 固定，跨 step/跨机器可比）。
     # 8 个样本的 val 噪声足以让"哪一步最好"变成随机事件。
-    val = LLCUnconditionalDataset(a.manifest,split='val',patch=cfg['patch'],length=a.val_n,
-                                  seed=417,frames=frames)
+    val = DS(a.manifest,split='val',patch=cfg['patch'],length=a.val_n,
+                                  seed=417,frames=frames,full=cfg.get('full',False))
     out = Path(a.out)
     if rank == 0:
         out.mkdir(parents=True,exist_ok=bool(a.resume))
@@ -168,13 +171,15 @@ def main():
         net.train()
         opt.zero_grad(set_to_none=True)
         batches = [next(iterator) for _ in range(a.accum)]
-        count = sum(b['E'].sum() for b in batches).to(device)
+        # 有真实观测掩码时只统计有真值的像素（JAXA 微调），否则沿用海洋掩码。
+        count = sum((b['valid'] if 'valid' in b else b['E']).sum() for b in batches).to(device)
         if world>1:
             dist.all_reduce(count)
         step_sum = torch.zeros((),device=device)
         forward_seconds = backward_seconds = 0.0
         for j,b in enumerate(batches):
             x,E = b['x'].to(device),b['E'].to(device)
+            doy = b['doy'].to(device) if 'doy' in b else None
             sync = wrapped.no_sync() if world>1 and j<a.accum-1 else contextlib.nullcontext()
             offload = torch.autograd.graph.save_on_cpu(pin_memory=False) if a.activation_offload else contextlib.nullcontext()
             with sync, offload, torch.autocast(device.type,dtype=torch.bfloat16,enabled=a.bf16):
@@ -184,9 +189,11 @@ def main():
                 if a.spectral_lam > 0:
                     numerator,_,sigma,spec_value = uncond_edm_loss_spectral(
                         wrapped,x,E,cfg['P_mean'],cfg['P_std'],
-                        lam=a.spectral_lam,bands=bands)
+                        lam=a.spectral_lam,bands=bands,doy=doy)
                 else:
-                    numerator,_,sigma = uncond_edm_loss(wrapped,x,E,cfg['P_mean'],cfg['P_std'])
+                    numerator,_,sigma = uncond_edm_loss(
+                        wrapped,x,E,cfg['P_mean'],cfg['P_std'],doy=doy,
+                        valid=(b['valid'].to(device) if 'valid' in b else None))
                     spec_value = None
                 loss = numerator*world/count
                 if not torch.isfinite(loss):
@@ -255,6 +262,7 @@ def main():
                     for i in range(len(val)):
                         b=val[i]
                         xv, Ev = b['x'][None].to(device), b['E'][None].to(device)
+                        doyv = b['doy'][None].to(device) if 'doy' in b else None
                         # 每个样本用同一组噪声，对固定 sigma 网格逐个算 loss 再取平均。
                         # 之前从 P_mean/P_std 随机抽 sigma，验证指标方差大，best ckpt 选择
                         # 会被噪声带偏；固定网格后不同 step 之间才可比。
@@ -263,7 +271,7 @@ def main():
                         ratios = []
                         with torch.autocast(device.type,dtype=torch.bfloat16,enabled=a.bf16):
                             for s in grid:
-                                n,nm,nd,d,_,r=uncond_edm_loss_parts(net,xv,Ev,sigma=s.reshape(1),noise=noise)
+                                n,nm,nd,d,_,r=uncond_edm_loss_parts(net,xv,Ev,sigma=s.reshape(1),noise=noise,doy=doyv)
                                 per_sigma[0].append(float(n/d))
                                 per_sigma[1].append(float(nm/d))
                                 per_sigma[2].append(float(nd/d))

@@ -1,0 +1,30 @@
+# 整场无条件先验（单帧），目标是 LLC 距平场：
+#   A = (SST - 年+半年谐波气候态) / 0.694 degC     → std ≈ 1
+# 依据 outputs/reports/20261211_llc_hourly_climatology/summary.json（2026-12-11 实测）：
+#   - 逐像素总 std 2.613 degC，两个年谐波解释 93% 方差
+#   - 距平残差 std 0.694 degC（日谐波只贡献 0.005，故不作为确定性项扣除）
+#   - sigma_max 取 5x sigma_data（物理 3.5 degC），替代绝对场的 24
+frames: 1
+stride_hours: 1
+patch: 704            # 仅作 img_resolution；整场模式下数据不裁剪
+full: true
+doy: false            # 季节已由解析气候态扣除，不再需要 doy 通道
+model_channels: 96
+channel_mult: [1, 2, 2, 2]
+num_blocks: 4
+attn_resolutions: [88]
+dropout: 0.10
+embedding_type: positional
+channel_mult_noise: 1
+encoder_type: standard
+decoder_type: standard
+resample_filter: [1, 1]
+temporal_levels: ['88x88']
+P_mean: -0.8          # 对齐论文噪声区间（约 [0.09, 1]）；500 步版的 -1.2/σmax5 大半训练步耗在端点
+P_std: 1.0
+sigma_min: 0.001
+sigma_max: 1.5        # 数据已归一化到 std=1，噪声上限取 1.5 倍即可
+lr: 0.0002            # 论文 2e-4
+batch: 4              # 整场单样本 ~7 GiB 激活，A100 80GB 上 batch 4 安全
+accum: 4              # 有效 batch = 4 x 4 x 4 卡 = 64（不变）
+ema_halflife_kseq: 300.0   # kimg；有效 batch 64 时约 4.7k 步

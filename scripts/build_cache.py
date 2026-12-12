@@ -23,7 +23,7 @@ from datetime import datetime
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from training import grids, sstdata
 
-S = "/data/sst_data/sst_missing_value_imputation"
+S = os.environ.get("SST_DATA_ROOT", "/data/sst_data/sst_missing_value_imputation")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # 每个任务的全局配置（fork 后共享，不序列化大对象）
