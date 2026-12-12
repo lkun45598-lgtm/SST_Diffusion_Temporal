@@ -24,7 +24,7 @@ from training import grids
 from training.plotstyle import (apply_paper_style, sst_cmap, draw, gray_base, style_axes,
                                 title, annotate_panel, annotate_metric, save_fig, fig_path, MISSING)
 
-SRC = "/data/sst_data/sst_missing_value_imputation/Jaxa_Vaild/rss_mw_oi_sst_v5.1/raw"
+SRC = os.path.join(os.environ.get("SST_DATA_ROOT", "/data/sst_data/sst_missing_value_imputation"), "Jaxa_Vaild/rss_mw_oi_sst_v5.1/raw")
 BIT_WATER, BIT_LAND, BIT_ICE, BIT_MW = 1, 2, 8, 64
 EXTENT = (grids.LON0, grids.LON1, grids.LAT_S, grids.LAT_N)
 RUN = "mw_oi_v5.1"
