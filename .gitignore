@@ -22,3 +22,7 @@ outputs/
 .env
 .env.*
 .venv/
+
+# Local PhysRes verification inputs, compiler outputs and scratch arrays.
+/panels/
+/verification/
